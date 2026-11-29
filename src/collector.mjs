@@ -120,7 +120,7 @@ export function collectOnce(db, runtime, { now = new Date(), emit = true, source
       )
       const idleSince = s.status === 'idle' ? (row?.status === 'idle' && !idleWorkStarted && row.idle_since || at) : null
       const values = [s.provider_session ?? row?.provider_session ?? null, s.project, s.cwd, s.title, s.pane_label ?? null,
-        s.provider ?? row?.provider ?? null, s.status, JSON.stringify(s.fields), attentionSince, attentionKind, s.fields.lastUserMessageAt, s.archived ? 1 : 0, idleSince]
+        s.provider ?? row?.provider ?? null, s.status, JSON.stringify(s.fields), attentionSince, attentionKind, s.fields.lastUserMessageAt ?? null, s.archived ? 1 : 0, idleSince]
       let sessionId
       if (!row) {
         sessionId = Number(insert.run(s.runtime, s.runtime_ref, ...values, at, at).lastInsertRowid)
