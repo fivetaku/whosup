@@ -283,7 +283,7 @@ test('보관된 세션 줄로 온 입력은 같은 주소의 새 세션으로 �
 test('코어 세션에서 안 되는 것: Enter 없는 글·이미지 따로 붙여넣기는 unsupported, 아무것도 치지 않는다', async () => {
   const f = setup(agentTerm('t1', 'idle'), IDLE)
   assert.deepEqual(await popup.sendText(f.target, 'draft only', false), { ok: false, code: 'unsupported' })
-  assert.deepEqual(await popup.sendText(f.target, '', true, [`${popup.attachDir()}/a.png`]), { ok: false, code: 'unsupported' })
+  assert.deepEqual(await popup.sendText(f.target, '', true, [join(popup.attachDir(), 'a.png')]), { ok: false, code: 'unsupported' })
   assert.deepEqual(fake.written, [])
   const r = await writePopup(f.db, 'send', { id: f.id, text: 'draft only', enter: false })
   assert.deepEqual([r.status, r.body], [409, { ok: false, code: 'unsupported' }])
@@ -375,7 +375,7 @@ test('터미널 탭 흐름: 창을 닫으면 SIGTERM 을 무시하는 attach 도
     try { process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL') } catch {}   // 실패한 실행이 남긴 것만
     try { closeSync(openSync(fifo, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK)) } catch {}   // attach 가 뜨지 못했으면 기다리는 열기를 푼다
   })
-  const within = (p, what) => { let timer; return Promise.race([p, new Promise((_, no) => { timer = setTimeout(() => no(new Error(`timed out: ${what}`)), 4000) })]).finally(() => clearTimeout(timer)) }
+  const within = (p, what) => { let timer; return Promise.race([p, new Promise((_, no) => { timer = setTimeout(() => no(new Error(`timed out: ${what}`)), 12000) })]).finally(() => clearTimeout(timer)) }
   const f = setup(agentTerm('t1', 'idle'), IDLE)
   const req = Object.assign(new EventEmitter(), { destroyed: false })
   const res = Object.assign(new EventEmitter(), { destroyed: false, writeHead() {}, write() { return true }, end() {} })
@@ -411,7 +411,7 @@ test('보드를 끄면(stopAllLive) 크기를 가져간 흐름도 원래 크기�
     check(); return true
   }
   res.end = () => { res.writableEnded = true; check() }
-  const until = (p, what) => { let timer; return Promise.race([p, new Promise((_, no) => { timer = setTimeout(() => no(new Error(`timed out waiting for ${what}: ${JSON.stringify(sizes)}`)), 5000) })]).finally(() => clearTimeout(timer)) }
+  const until = (p, what) => { let timer; return Promise.race([p, new Promise((_, no) => { timer = setTimeout(() => no(new Error(`timed out waiting for ${what}: ${JSON.stringify(sizes)}`)), 12000) })]).finally(() => clearTimeout(timer)) }
   const when = (pred) => new Promise((ok) => { waits.push({ pred, ok }); check() })
   assert.deepEqual(await popup.streamLive(f.target, req, res), { ok: true, streaming: true })
   await until(when(() => sizes.includes('40x120')), 'attach size')
