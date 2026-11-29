@@ -13,7 +13,7 @@
 // 치지 말고(force:false) 상태가 그대로일 때만 치라고(if) 한다. 칩(모델·effort 등)은 Claude Code 세션이면 코어에서도 명령으로 되고,
 // 첨부는 창이 파일 경로를 글 끝에 붙여 한 번에 보낸다. 코어 세션에서 안 되는 것(Enter 없는 글, 이미지 따로 붙여넣기,
 // 화면 지문 없는 일반 키)은 unsupported로 답한다. 그 밖의 런타임도 unsupported.
-import { execFile, spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createHash, randomBytes } from 'node:crypto'
 import { stripVTControlCharacters } from 'node:util'
@@ -365,7 +365,13 @@ const sizeNow = async (t) => {
 const FOLLOW_MS = 1000
 // 열린 흐름에 보내는 ping 간격. 쓰지 않는 연결은 상대가 사라져도(휴대폰이 TCP 를 닫지 못하고 끊김) 알 길이 없다.
 const PING_MS = 15_000
-const STOP_MS = 2000   // 흐름을 끝낼 때 도우미(그 안의 attach 까지)가 끝나기를 기다리는 한도. 넘으면 SIGKILL.
+const STOP_MS = Number(process.env.WHOSUP_TEST_STOP_MS) || 2000   // 흐름을 끝낼 때 도우미(그 안의 attach 까지)가 끝나기를 기다리는 한도. 넘으면 SIGKILL.
+// 도우미를 SIGKILL 하면 파이썬의 정리(attach 끄기)가 돌지 않아, SIGTERM 을 무시하는 attach 가 고아로 남는다(공개 CI 느린 macOS 실측).
+// 그래서 도우미의 자식(attach — pty.fork 로 새 세션이라 프로세스 그룹으로는 닿지 않는다)을 먼저 SIGKILL 한 뒤 도우미를 죽인다.
+function killHelper(child) {
+  try { for (const pid of execFileSync('pgrep', ['-P', String(child.pid)], { encoding: 'utf8', timeout: 1000, killSignal: 'SIGKILL' }).split(/\s+/).filter(Boolean)) { try { process.kill(Number(pid), 'SIGKILL') } catch {} } } catch {}
+  try { child.kill('SIGKILL') } catch {}
+}
 const RESTORE_MS = 500   // 크기를 되돌린 뒤 터미널이 다시 그린 출력을 기다리는 한도
 const streams = new Map()   // 흐름 id → { child, rowId, t, rows, cols, bytes, res, open, claimed, home, stop }
 const within = (p, ms) => new Promise((resolve) => { const timer = setTimeout(() => resolve(false), ms); p.then(() => { clearTimeout(timer); resolve(true) }) })
@@ -420,7 +426,7 @@ export async function streamLive(t, req, res, { onClose = (/** @type {number} */
     if (s.claimed && reason !== 'taken' && child.exitCode === null && child.signalCode === null) await restoreSize(s)
     if (writable()) { try { res.write(`event: end\ndata: ${JSON.stringify(reason ? { reason } : {})}\n\n`); res.end() } catch {} }
     try { child.stdin.end() } catch {}
-    if (!(await within(exited, STOP_MS))) { try { child.kill('SIGKILL') } catch {} }
+    if (!(await within(exited, STOP_MS))) killHelper(child)
     live.delete(child)
   })())
   const end = () => { s.stop() }
