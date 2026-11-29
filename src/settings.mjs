@@ -3,10 +3,12 @@
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { getMeta, setMeta } from './db.mjs'
+import { getMeta, setMeta, transaction } from './db.mjs'
 import { isWindows } from './platform.mjs'
 
 const RESET = Symbol('reset')
+// 새 값은 환경변수로만 정한다. 구 DB의 값은 명시적으로 지울 때까지 유지한다.
+const ENV_ONLY = new Set(['gone_misses', 'stale_collect_sec', 'unreachable_ttl_h'])
 
 export const SETTINGS = {
   seen_snooze_min: { def: 30, min: 1, max: 1440, env: 'WHOSUP_SEEN_SNOOZE_MIN' },
@@ -31,17 +33,38 @@ export const SETTINGS = {
 export const TEXT_SETTINGS = {
   agent_cmd: { def: 'claude', env: 'AGENT_CMD', max: 200 },
   front_app: { def: '', env: 'FRONT_APP', max: 60, pattern: /^[A-Za-z0-9 ._-]+$/, windows: { max: 260, pattern: null } },
-  // 세션을 여는 곳: terminal(서버 화면의 터미널 창, 기본) | web(데스크별 웹 터미널 주소, ovis 등) | both. 자동 층이 없다 — ovis가 있어도
+  // 세션을 여는 곳: terminal(서버 화면의 터미널 창, 기본) | web(데스크별 웹 터미널 주소). 자동 층이 없다 — ovis가 있어도
   // 기본은 터미널이고(오너 결정 11-11), 첫 실행 안내나 설정에서 사람이 고른 값만 바꾼다. 브라우저에 저장한 값이 있으면 그게 먼저다.
-  click_target: { def: 'terminal', env: 'WHOSUP_CLICK_TARGET', max: 8, pattern: /^(terminal|web|both)$/, choices: ['terminal', 'web', 'both'] },
+  click_target: { def: 'terminal', env: 'WHOSUP_CLICK_TARGET', max: 8, pattern: /^(terminal|web)$/, choices: ['terminal', 'web'] },
   // Herdr 앱(herdr-core) 세션을 여는 곳: app(Herdr 앱, 앱 창이 없으면 터미널 창) | terminal(늘 터미널 창에서 hc attach).
   core_target: { def: 'app', env: 'WHOSUP_CORE_TARGET', max: 8, pattern: /^(app|terminal)$/, choices: ['app', 'terminal'] },
+  core_app: { def: '', env: 'WHOSUP_CORE_APP', max: 5, pattern: /^(herdr|ovis)$/, choices: ['herdr', 'ovis'] },
+  win_shell: { def: 'auto', env: 'WHOSUP_WIN_SHELL', max: 10, pattern: /^(auto|powershell|pwsh)$/, choices: ['auto', 'powershell', 'pwsh'] },
   // 꺼 둔 데스크를 켤 때 꺼지기 전에 돌던 대화를 이어 열까: on(늘, 기본 — 오너 결정 11-21) | ask(켤 때마다 보드가 묻는다) | off(잇지 않는다).
   // 새로 시작하고 싶은 데스크에서 지난 대화가 저절로 켜지지 않게 하는 스위치다. 켜기 요청의 resume 이 이번 한 번은 이 값보다 먼저다.
   desk_resume: { def: 'on', env: 'WHOSUP_DESK_RESUME', max: 3, pattern: /^(on|ask|off)$/, choices: ['on', 'ask', 'off'] },
+  // 재부팅 복구(board/reboot.mjs): 부팅 뒤 재부팅 전에 돌던 대화를 이어 열까. off(하지 않는다) | dry(띠만 띄우고 사람이 "모두 이어서 열기"를
+  // 누를 때만 연다 — 기본, 오너 결정 11-29) | on(보는 사람이 있으면 20초 카운트다운 뒤 확정분을 연다).
+  reboot_resume: { def: 'dry', env: 'WHOSUP_REBOOT_RESUME', max: 3, pattern: /^(off|dry|on)$/, choices: ['off', 'dry', 'on'] },
+  // on 일 때 보는 사람이 없어도 카운트다운을 돌릴까(무인 실행). 기본 off — 따로 승인받아 켠다.
+  reboot_resume_unattended: { def: 'off', env: 'WHOSUP_REBOOT_RESUME_UNATTENDED', max: 3, pattern: /^(off|on)$/, choices: ['off', 'on'] },
+  // omo 대화를 자동 경로(데스크 켜기·재부팅 복구의 확정)로 이어 열까. 기본 off: 그동안 omo 칸은 확인 필요로만 보이고 사람이 고를 때만 연다.
+  'resume_auto:omo': { def: 'off', env: 'WHOSUP_RESUME_AUTO_OMO', max: 3, pattern: /^(off|on)$/, choices: ['off', 'on'] },
+  // omo 대화를 이어 여는 명령 틀. {id} 가 정확히 한 번 들어 있어야 한다(대화 기록 헤더의 폴더로 cd 한 뒤 친다 — board/context.mjs resumeCommand).
+  'resume_cmd:omo': { def: 'omo --session {id}', env: 'WHOSUP_RESUME_CMD_OMO', max: 200, check: (v) => v.split('{id}').length === 2 },
+  // grok·agy·codex: 오너 결정(11-29)으로 자동 복구 대상이다(기본 on). 명령 틀은 omo 와 같은 규칙(대화 폴더로 cd 한 뒤 친다, {id} 한 번).
+  // grok 은 원래 대화 폴더에서 열면 폴더 신뢰 화면이 뜨지 않는다. PATH 의 /opt/homebrew/bin/grok 은 다른 제품이다 — 칸의 zsh 는 ~/.grok/bin 이 앞선다.
+  'resume_auto:grok': { def: 'on', env: 'WHOSUP_RESUME_AUTO_GROK', max: 3, pattern: /^(off|on)$/, choices: ['off', 'on'] },
+  'resume_cmd:grok': { def: 'grok --resume {id}', env: 'WHOSUP_RESUME_CMD_GROK', max: 200, check: (v) => v.split('{id}').length === 2 },
+  // agy: 틀 뒤에 --settings '{"trustedWorkspaces":[대화 폴더, /private 짝]}' 를 붙인다(board/context.mjs EXTRA_ARGS — 저장되지 않는 그 실행만의 설정).
+  'resume_auto:agy': { def: 'on', env: 'WHOSUP_RESUME_AUTO_AGY', max: 3, pattern: /^(off|on)$/, choices: ['off', 'on'] },
+  'resume_cmd:agy': { def: 'agy --conversation {id} --dangerously-skip-permissions', env: 'WHOSUP_RESUME_CMD_AGY', max: 200, check: (v) => v.split('{id}').length === 2 },
+  // codex: 오너는 `codex --no-daemon` 으로 띄운다(전역 플래그는 resume 앞). 대화 id 는 SessionStart 훅(scripts/codex-session-hook.mjs)이 적은 칸 기록으로 확정한다.
+  'resume_auto:codex': { def: 'on', env: 'WHOSUP_RESUME_AUTO_CODEX', max: 3, pattern: /^(off|on)$/, choices: ['off', 'on'] },
+  'resume_cmd:codex': { def: 'codex --no-daemon resume {id}', env: 'WHOSUP_RESUME_CMD_CODEX', max: 200, check: (v) => v.split('{id}').length === 2 },
 }
 const specFor = (spec) => (spec.windows && isWindows() ? { ...spec, ...spec.windows } : spec)
-const validText = (spec0, v) => { const spec = specFor(spec0); return typeof v === 'string' && v.trim().length > 0 && v.length <= spec.max && !/[\r\n\0]/.test(v) && (!spec.pattern || spec.pattern.test(v.trim())) }
+const validText = (spec0, v) => { const spec = specFor(spec0); return typeof v === 'string' && v.trim().length > 0 && v.length <= spec.max && !/[\r\n\0]/.test(v) && (!spec.pattern || spec.pattern.test(v.trim())) && (!spec.check || spec.check(v.trim())) }
 // 글자 설정 하나의 값이 받아들일 수 있는 값인지(setSettings와 같은 검사). 설치 셋업(src/setup.mjs)과 setup.json 가져오기가 쓴다.
 export const validTextSetting = (key, v) => Boolean(TEXT_SETTINGS[key]) && validText(TEXT_SETTINGS[key], v)
 
@@ -88,7 +111,9 @@ export function autoCores() {
   return out
 }
 const autoNum = (key, spec) => { const v = auto.values[key]; return typeof v === 'number' && valid(spec, v) ? v : undefined }
-const autoText = (key, spec) => { const v = auto.values[key]; return typeof v === 'string' && validText(spec, v) ? v : undefined }
+// 옛 값은 읽을 때만 터미널로 간주한다. 설정의 우선순위와 출처는 그대로다.
+const readText = (key, v) => key === 'click_target' && typeof v === 'string' && v.trim() === 'both' ? 'terminal' : v
+const autoText = (key, spec) => { const v = readText(key, auto.values[key]); return typeof v === 'string' && validText(spec, v) ? v : undefined }
 
 export function getSettings(db) {
   const out = {}
@@ -98,34 +123,111 @@ export function getSettings(db) {
     out[key] = cands.find((v) => v !== undefined && valid(spec, v)) ?? spec.def
   }
   for (const [key, spec] of Object.entries(TEXT_SETTINGS)) {
-    const cands = [db ? getMeta(db, `setting.${key}`) : null, process.env[spec.env], autoText(key, spec), spec.def]
+    const cands = [readText(key, db ? getMeta(db, `setting.${key}`) : null), readText(key, process.env[spec.env]), autoText(key, spec), spec.def]
     out[key] = (cands.find((v) => v != null && validText(spec, v)) ?? spec.def).trim()
   }
   return out
 }
 
+// 브라우저의 validOpenUrl과 같은 주소 틀만 받는다. 실제로 탭을 여는 쪽에서도 같은 검사를 한다.
+const validOpenUrl = (t) => {
+  if (typeof t !== 'string' || !/^https?:\/\/\S+$/i.test(t) || !t.includes('{pane}')) return false
+  try { const u = new URL(t.replace(/\{(?:session|pane)\}/g, 'x')); return (u.protocol === 'http:' || u.protocol === 'https:') && Boolean(u.hostname) } catch { return false }
+}
+const urlKey = (key) => key === 'open_url' || /^open_url:(?:[A-Za-z0-9._][A-Za-z0-9._-]*|core:(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9._-]*)$/.test(key)
+export function savedOpenUrls(db) {
+  if (!db) return {}
+  const rows = db.prepare("SELECT key, value FROM meta WHERE key = 'setting.open_url' OR key GLOB 'setting.open_url:*'").all()
+  return Object.fromEntries(rows.map(({ key, value }) => [key.slice('setting.'.length), value]))
+}
+// 빈 값은 덮어쓰기를 지워 감지 주소를 다시 쓰는 뜻이다. 코어 전용 주소로 herdr 세션을 열 수는 없다.
+const effectiveUrls = (saved) => ({ ...Object.fromEntries(Object.entries(auto.values).filter(([k]) => urlKey(k))), ...saved })
+
+// Only compare the local authority. Never probe or follow a URL entered by a browser.
+function localOvisPort(template) {
+  if (!validOpenUrl(template)) return null
+  const m = /^http:\/\/(?:127\.0\.0\.1|localhost):(\d+)(?:\/|[?#])/i.exec(template)
+  return m && Number(m[1]) <= 65535 ? Number(m[1]) : null
+}
+// An unowned bridge needs one explicit desk URL; the shared default must never assign it.
+// Confirmed desks can still use their existing reverse-proxy URL.
+export function webEndpointFor(desk, saved, requested = undefined) {
+  const summary = auto.result?.summary
+  const endpoints = summary?.ovis || []
+  const key = `open_url:${desk}`
+  const specific = requested ?? saved[key]
+  if (requested !== undefined && !validOpenUrl(requested)) return null
+  const candidate = endpoints.find((o) => o.manual_url && o.port === localOvisPort(specific))
+  if (candidate) {
+    if (!summary.herdr?.sessions?.includes(desk)) return null
+    if (Object.entries(saved).some(([k, v]) => k !== key && k.startsWith('open_url:') && !k.startsWith('open_url:core:') && localOvisPort(v) === candidate.port)) return null
+    return candidate
+  }
+  const confirmed = endpoints.find((o) => o.confirmed && o.session === desk)
+  if (!confirmed) return null
+  const template = specific || auto.values[key] || saved.open_url || confirmed.url
+  // Never accept a loopback service on another port, even if a different desk was confirmed.
+  if (!validOpenUrl(template) || (localOvisPort(template) && localOvisPort(template) !== confirmed.port)) return null
+  return confirmed
+}
+
+export function webAvailable(saved) {
+  const summary = auto.result?.summary
+  const desks = new Set([...(summary?.herdr?.sessions || []), ...(summary?.ovis || []).filter((o) => o.confirmed).map((o) => o.session)])
+  return [...desks].some((desk) => webEndpointFor(desk, saved))
+}
+
 // patch의 키·값을 검사해 저장한다. 하나라도 틀리면 아무것도 저장하지 않고 이유를 돌려준다.
 export function setSettings(db, patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return { ok: false, errors: ['settings must be an object'] }
   const errors = []
   const clean = {}
-  for (const [key, raw] of Object.entries(patch || {})) {
-    if (raw === null || raw === '') { if (SETTINGS[key] || TEXT_SETTINGS[key]) clean[key] = RESET; else errors.push(`unknown setting ${key}`); continue } // 비우면 기본값(환경변수 > 코드 기본값)으로 되돌린다
-    if (TEXT_SETTINGS[key]) {
-      if (!validText(TEXT_SETTINGS[key], raw)) { const sp = specFor(TEXT_SETTINGS[key]); errors.push(sp.choices ? `${key} must be one of ${sp.choices.join(', ')}` : sp.pattern ? `${key} must be an app name: letters, digits, spaces, . _ - (up to ${sp.max})` : `${key} must be one line of 1–${sp.max} characters`); continue }
+  for (const [key, raw] of Object.entries(patch)) {
+    if (!Object.hasOwn(SETTINGS, key) && !Object.hasOwn(TEXT_SETTINGS, key) && !urlKey(key)) { errors.push(`unknown setting ${key}`); continue }
+    if (raw === null || raw === '') { clean[key] = RESET; continue }
+    if (ENV_ONLY.has(key)) { errors.push(`${key} must be configured with ${SETTINGS[key].env}`); continue }
+    if (urlKey(key)) {
+      if (typeof raw !== 'string' || !validOpenUrl(raw.trim())) errors.push(`${key} must be an http(s) URL template containing {pane}`)
+      else clean[key] = raw.trim()
+      continue
+    }
+    if (Object.hasOwn(TEXT_SETTINGS, key)) {
+      if (!validText(TEXT_SETTINGS[key], raw)) { const sp = specFor(TEXT_SETTINGS[key]); errors.push(sp.choices ? `${key} must be one of ${sp.choices.join(', ')}` : sp.check ? `${key} must be one line of 1–${sp.max} characters with {id} exactly once` : sp.pattern ? `${key} must be an app name: letters, digits, spaces, . _ - (up to ${sp.max})` : `${key} must be one line of 1–${sp.max} characters`); continue }
       clean[key] = raw.trim(); continue
     }
     const spec = SETTINGS[key]
-    if (!spec) { errors.push(`unknown setting ${key}`); continue }
-    const v = typeof raw === 'boolean' ? Number(raw) : Number(raw)
+    const v = ['boolean', 'number', 'string'].includes(typeof raw) ? Number(raw) : NaN
     if (!valid(spec, v)) { errors.push(`${key} must be an integer ${spec.min}–${spec.max}`); continue }
     clean[key] = v
   }
   if (errors.length) return { ok: false, errors }
-  for (const [k, v] of Object.entries(clean)) {
-    if (v === RESET) db.prepare('DELETE FROM meta WHERE key = ?').run(`setting.${k}`)
-    else setMeta(db, `setting.${k}`, v)
+  const urlChanges = Object.entries(clean).filter(([k]) => urlKey(k))
+  if (Object.hasOwn(clean, 'click_target') || urlChanges.length) {
+    const target = clean.click_target === RESET ? getSettings(null).click_target : clean.click_target ?? getSettings(db).click_target
+    if (target === 'web') {
+      const saved = savedOpenUrls(db)
+      for (const [k, v] of urlChanges) { if (v === RESET) delete saved[k]; else saved[k] = v }
+      const manualPorts = new Set((auto.result?.summary?.ovis || []).filter((o) => o.manual_url).map((o) => o.port))
+      for (const [k, v] of Object.entries(saved)) {
+        if (k.startsWith('open_url:core:') || !manualPorts.has(localOvisPort(v))) continue
+        if (k === 'open_url' || !webEndpointFor(k.slice(9), saved)) errors.push(`${k}: a detected Ovis candidate needs one explicit running herdr desk`)
+      }
+      for (const [k, v] of urlChanges) {
+        if (v === RESET || !k.startsWith('open_url:') || k.startsWith('open_url:core:')) continue
+        const desk = k.slice('open_url:'.length)
+        if (auto.result?.summary?.herdr?.sessions?.includes(desk) && !webEndpointFor(desk, saved)) errors.push(`${k}: no detected Ovis endpoint for this desk`)
+      }
+      if (!webAvailable(saved)) errors.push('web requires detected Ovis and a valid URL template for its herdr desk')
+    }
   }
-  return { ok: true, settings: getSettings(db) }
+  if (errors.length) return { ok: false, errors }
+  transaction(db, () => {
+    for (const [k, v] of Object.entries(clean)) {
+      if (v === RESET) db.prepare('DELETE FROM meta WHERE key = ?').run(`setting.${k}`)
+      else setMeta(db, `setting.${k}`, v)
+    }
+  })
+  return { ok: true, settings: { ...getSettings(db), ...savedOpenUrls(db) } }
 }
 
 // 키마다 지금 값이 어디서 왔는지(옛 모양): saved(설정) | env(환경변수) | auto(자동 감지) | default(코드 기본값). 설정 화면이 '(환경변수)'처럼 보인다(I-11).
@@ -159,9 +261,9 @@ export function settingOrigins(db) {
       : autoNum(key, spec) !== undefined ? autoOrigin(key) : { source: 'default' }
   }
   for (const [key, spec] of Object.entries(TEXT_SETTINGS)) {
-    const saved = db ? getMeta(db, `setting.${key}`) : null
+    const saved = readText(key, db ? getMeta(db, `setting.${key}`) : null)
     out[key] = saved != null && validText(spec, saved) ? { source: 'panel' }
-      : process.env[spec.env] != null && validText(spec, process.env[spec.env]) ? envOrigin(spec.env)
+      : validText(spec, readText(key, process.env[spec.env])) ? envOrigin(spec.env)
       : autoText(key, spec) !== undefined ? autoOrigin(key) : { source: 'default' }
   }
   return out
@@ -180,13 +282,13 @@ export function frontAppChoice(db) {
 export function clientDefaults(db) {
   const s = getSettings(db)
   const out = { 'whosup-open-url-on': s.click_target === 'terminal' ? 'off' : 'on', 'whosup-raise': s.click_target === 'web' ? 'off' : 'on' }
-  for (const [k, v] of Object.entries(auto.values)) if (k.startsWith('open_url:') && typeof v === 'string') out[`whosup-open-url:${k.slice('open_url:'.length)}`] = v
+  for (const [k, v] of Object.entries(effectiveUrls(savedOpenUrls(db)))) if (validOpenUrl(v)) out[k.replace('open_url', 'whosup-open-url')] = v
   // whosup-open-url-core:<코어 이름> = 그 herdr-core 코어를 보여 주는 웹 주소(코어 프로필의 url). 데스크에 적어 둔 주소가 없을 때 쓴다.
   for (const c of autoCores()) if (c.url) out[`whosup-open-url-core:${c.name}`] = c.url
   return out
 }
 
 export const SETTING_RANGES = Object.fromEntries([
-  ...Object.entries(SETTINGS).map(([k, s]) => [k, { def: s.def, min: s.min, max: s.max }]),
+  ...Object.entries(SETTINGS).filter(([k]) => !ENV_ONLY.has(k)).map(([k, s]) => [k, { def: s.def, min: s.min, max: s.max }]),
   ...Object.entries(TEXT_SETTINGS).map(([k, s]) => [k, { def: s.def, text: true, max: s.max, ...(s.choices ? { choices: s.choices } : {}) }]),   // max는 macOS 기준(윈도우 front_app은 260)
 ])

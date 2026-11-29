@@ -5,12 +5,14 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { acquireLock, openDb, STATE_DIR } from '../src/db.mjs'
 import { forgetDownSince } from '../src/collector.mjs'
 import { applyLiveSettings, startBoard } from '../src/board/server.mjs'
+import { stopAllLive } from '../src/board/popup.mjs'
 import { notifyPass } from '../src/notify.mjs'
 import * as herdr from '../src/runtime/herdr.mjs'
 import { collectAll, watchAll, stopWatching } from '../src/runtime/index.mjs'
 import { frontAppChoice, setAutoValues } from '../src/settings.mjs'
 import { autoIsFresh, detectLine, pendingCoreRetry, readAuto, refreshAuto, watchOvisRegistry } from '../src/autoconf.mjs'
 import { setupFilePath } from '../src/setup.mjs'
+import { capturePreBoot, rebootResumePass } from '../src/board/reboot.mjs'
 
 const INTERVAL_MS = Number(process.env.WHOSUP_INTERVAL || 3) * 1000
 mkdirSync(STATE_DIR, { recursive: true })
@@ -79,6 +81,9 @@ else {
   }).catch((err) => log(`autoconf failed: ${String(err.message || err).slice(0, 200)}`))
 }
 
+// 재부팅 복구(src/board/reboot.mjs): 첫 수집이 덮어쓰기 전에 부팅 전 마지막 정상 수집 시각을 읽어 둔다.
+try { capturePreBoot(db) } catch (err) { log(`reboot resume: ${String(err.message || err).slice(0, 200)}`) }
+let lastRebootNote = ''
 let first = true
 let ticking = false
 let lastNote = ''
@@ -107,6 +112,13 @@ const tick = async () => {
       try { watchAll(runtimes, kick) } catch (err) { log(`watch failed: ${err.message.slice(0, 200)}`) }
     } catch (err) { log(`collect failed: ${err.message.slice(0, 200)}`) }
     try { notifyPass(db, { prime: first }) } catch (err) { log(`notify failed: ${err.message.slice(0, 200)}`) }
+    // 부팅당 한 번 계획을 세우고(모드 off 면 아무것도 하지 않는다), on 모드면 보는 사람이 있을 때 카운트다운 뒤 확정분을 연다. 실패해도 보드는 돈다.
+    try {
+      const r = await rebootResumePass(db)
+      const note = r.why === 'planned' ? `reboot resume: planned ${r.plan.items.length} panes (A ${r.plan.items.filter((x) => x.class === 'A').length}, B ${r.plan.items.filter((x) => x.class === 'B').length})${r.plan.downgraded ? ' — downgraded to dry' : ''}` : r.why === 'auto' ? `reboot resume: countdown ended, queued ${r.result?.queued ?? 0}` : ''
+      if (note && note !== lastRebootNote) { log(note); lastRebootNote = note; server?.notifyChange?.() }
+      if (r.why === 'countdown') server?.notifyChange?.()
+    } catch (err) { log(`reboot resume failed: ${String(err.message || err).slice(0, 200)}`) }
     first = false
   } finally { ticking = false; if (pending) { pending = false; setTimeout(tick, 0) } }
 }
@@ -125,9 +137,13 @@ for (let i = 0; i < 10; i++) {
 if (!server) { log('no free port'); process.exit(1) }
 writeFileSync(join(STATE_DIR, 'port'), String(port))
 log(`whosup listening at http://127.0.0.1:${port}`)
+if (server.tailnet) log(`whosup tailnet: ${server.tailnet.url}${server.tailnet.name ? ` (http://${server.tailnet.name}:${port})` : ''} — your own devices (untagged, same tailnet login as this computer) can operate the board; other tailnet devices can only watch it`)
+else if (server.tailnetError) log(`whosup tailnet: not opened (${server.tailnetError})`)
 herdr.startHelpers()
 
-const stop = () => { clearInterval(timer); stopRegistryWatch(); herdr.stopHelpers(); stopWatching(); server.close(); try { lock.close() } catch {}; log('stopped'); process.exit(0) }
+// 세션 창의 터미널 흐름을 먼저 끝낸다: 창이 가져간 터미널 크기를 되돌리고 attach 도우미를 거둔 뒤에 닫는다(GAP-6). 두 번째 신호는 무시한다.
+let stopping = false
+const stop = () => { if (stopping) return; stopping = true; stopAllLive().then(() => { clearInterval(timer); stopRegistryWatch(); herdr.stopHelpers(); stopWatching(); server.close(); try { lock.close() } catch {}; log('stopped'); process.exit(0) }) }
 process.on('SIGTERM', stop)
 process.on('SIGINT', stop)
 process.on('exit', () => herdr.stopHelpers())

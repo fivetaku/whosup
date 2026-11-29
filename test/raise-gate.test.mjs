@@ -482,7 +482,7 @@ test('리뷰 1: 도우미의 답을 기다리는 사이에 더 새 클릭이 왔
     assert.equal(herdr.raiseWarning(), 'mac_accessibility', answer)
     const before = [...calls.run]
     slow.resolve(answer)                                 // A 의 답이 이제야 온다
-    assert.equal(await a, 'raised')
+    assert.equal(await a, 'superseded')
     await drain()
     assert.deepEqual(calls.run, before, `앞 클릭은 더 부르지 않는다: ${answer}`)
     assert.equal(herdr.raiseWarning(), 'mac_accessibility', `더 새 클릭의 경고가 남아 있다: ${answer}`)

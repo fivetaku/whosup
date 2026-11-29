@@ -2,6 +2,8 @@ import { transaction, getMeta, setMeta } from './db.mjs'
 import { getSettings } from './settings.mjs'
 
 const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+const knownTurn = (value) => Number.isSafeInteger(value) && value > 0
+const realMessage = (value) => typeof value === 'string' && value.length > 0
 
 // 런타임 조회. listSnapshot이 있으면 확인 불가 데스크 목록까지 받는다.
 function snapshot(runtime) {
@@ -52,11 +54,11 @@ export function collectOnce(db, runtime, { now = new Date(), emit = true, source
   const get = db.prepare('SELECT * FROM session WHERE runtime = ? AND runtime_ref = ?')
   const insert = db.prepare(`INSERT INTO session
     (runtime, runtime_ref, provider_session, project, cwd, title, pane_label, provider, status, fields_json,
-     attention_since, attention_kind, last_user_msg_at, archived, first_seen, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+     attention_since, attention_kind, last_user_msg_at, archived, idle_since, first_seen, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
   const update = db.prepare(`UPDATE session SET provider_session = ?, project = ?, cwd = ?, title = ?, pane_label = ?,
     provider = ?, status = ?, fields_json = ?, attention_since = ?, attention_kind = ?, last_user_msg_at = ?, archived = ?,
-    miss_count = 0, unreachable = 0, updated_at = ? WHERE id = ?`)
+    idle_since = ?, skip_next_until = ?, miss_count = 0, unreachable = 0, updated_at = ? WHERE id = ?`)
   const resetAlerts = db.prepare('UPDATE session SET last_alert_at = NULL, alert_count = 0 WHERE id = ?')
   const addEvent = db.prepare('INSERT INTO event (session_id, at, field, before, after, source) VALUES (?, ?, ?, ?, ?, ?)')
   const unstash = db.prepare('UPDATE session SET stashed_at = NULL WHERE id = ?')
@@ -86,11 +88,18 @@ export function collectOnce(db, runtime, { now = new Date(), emit = true, source
       let hasState = row && row.fields_json !== '{}'
       let prev = hasState ? JSON.parse(row.fields_json) : null
       // 같은 주소를 새 터미널이 물려받았다(런타임이 incarnation으로 알려 준다): 옛 행은 닫힘으로 보내고 새 행으로 시작한다.
-      if (runtime.TRACKS_GONE && prev?.incarnation && s.fields.incarnation && prev.incarnation !== s.fields.incarnation) {
+      if (runtime.TRACKS_GONE && prev?.incarnation != null && prev.incarnation !== ''
+        && s.fields.incarnation != null && s.fields.incarnation !== '' && prev.incarnation !== s.fields.incarnation) {
         detach.run(`${row.runtime_ref}#${row.id}`, at, row.id)
         row = null; hasState = false; prev = null
       }
       s = inferDone(runtime, s, row, prev)
+      // 대화 id 를 해석기가 이번 수집에서 살아 있는 프로세스로 직접 확인한 시각(재부팅 복구가 "그때 확정한 값인가"를 이것으로 본다).
+      // 화면에 쓰는 provider_session 은 해석기가 답하지 못해도 예전 값을 이어 쓰지만(아래 values), 이 시각은 직접 확인한 때만 새로 적는다.
+      if (s.sidDirect && s.provider_session) s = { ...s, fields: { ...s.fields, sidSeenAt: at, sidSeen: s.provider_session } }
+      else if (prev?.sidSeenAt && (!s.provider_session || s.provider_session === prev.sidSeen)) s = { ...s, fields: { ...s.fields, sidSeenAt: prev.sidSeenAt, sidSeen: prev.sidSeen } }
+      // 대화 id 를 정하지 못한 까닭(sidWhy)은 칸이 셸로 돌아간 뒤에도(재부팅 뒤) 남긴다 — 에이전트가 다시 뜨면 그 해석기가 새로 정한다.
+      if (!s.fields.sidWhy && !s.provider && prev?.sidWhy) s = { ...s, fields: { ...s.fields, sidWhy: prev.sidWhy } }
       let attentionSince = null
       let attentionKind = null
       if (s.fields.requiresAttention) {
@@ -102,15 +111,29 @@ export function collectOnce(db, runtime, { now = new Date(), emit = true, source
         const sameEvent = continuing && prev?.attentionKey && prev.attentionKey === s.fields.attentionKey
         attentionSince = sameEvent ? row.attention_since : (s.attentionTimestamp || (continuing ? row.attention_since : at))
       }
+      // Two idle polls are one stretch unless both observations positively identify work between them.
+      // Missing turn/message metadata is not evidence: a known turn advance or two real, changed messages is.
+      const idleWorkStarted = row?.status === 'idle' && s.status === 'idle' && (
+        knownTurn(prev?.turn) && knownTurn(s.fields.turn) && s.fields.turn > prev.turn
+        || realMessage(prev?.lastUserMessageAt) && realMessage(s.fields.lastUserMessageAt)
+          && prev.lastUserMessageAt !== s.fields.lastUserMessageAt
+      )
+      const idleSince = s.status === 'idle' ? (row?.status === 'idle' && !idleWorkStarted && row.idle_since || at) : null
       const values = [s.provider_session ?? row?.provider_session ?? null, s.project, s.cwd, s.title, s.pane_label ?? null,
-        s.provider ?? row?.provider ?? null, s.status, JSON.stringify(s.fields), attentionSince, attentionKind, s.fields.lastUserMessageAt, s.archived ? 1 : 0]
+        s.provider ?? row?.provider ?? null, s.status, JSON.stringify(s.fields), attentionSince, attentionKind, s.fields.lastUserMessageAt ?? null, s.archived ? 1 : 0, idleSince]
       let sessionId
       if (!row) {
         sessionId = Number(insert.run(s.runtime, s.runtime_ref, ...values, at, at).lastInsertRowid)
         added += 1
       } else {
         sessionId = row.id
-        update.run(...values, at, row.id)
+        // Skip applies only to this visit: a new question/turn must reappear even within 30 minutes.
+        const sameIdleStretch = row.status === 'idle' && s.status === 'idle' && !idleWorkStarted
+        const sameVisit = row.status === s.status && attentionSince === row.attention_since
+          && same(prev?.attentionKey, s.fields.attentionKey)
+          && (sameIdleStretch || (same(prev?.turn, s.fields.turn) && same(prev?.lastUserMessageAt, s.fields.lastUserMessageAt)))
+          && (!s.fields.requiresAttention || (!resumedAfterGap && same(prev?.statusMsg, s.fields.statusMsg) && same(prev?.statusKind, s.fields.statusKind)))
+        update.run(...values, sameVisit ? row.skip_next_until : null, at, row.id)
         // 보관은 주의를 가리지 않는다(I-2): 보관한 세션이 다시 움직이면(작업 중·입력 필요·답변 도착) 판으로 돌려놓는다.
         if (row.stashed_at && s.status !== row.status && ['working', 'blocked', 'done'].includes(s.status)) {
           unstash.run(row.id)

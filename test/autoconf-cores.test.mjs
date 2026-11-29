@@ -262,10 +262,10 @@ test('서버 찾기: 등록부로 7317~7330 밖 포트의 서버를 찾고, 서�
   const found = await findOvis(process.platform, { XDG_CONFIG_HOME: join(home, '.config') }, { home, ports: [] })
   assert.deepEqual(found.map((o) => o.port).sort(), [app.port, plugin.port, plain.port, locked.port].sort(), '살아 있는 pid 의 포트만 물었다')
   assert.equal(gone.requests.length, 0, '죽은 pid 의 포트에는 요청이 가지 않는다')
-  assert.deepEqual(bare(byPort(found, app.port)), { port: app.port, answered: true, signed: true, serving: 'herdr-core', core: CORE, webOpen: true })
-  assert.deepEqual(bare(byPort(found, plugin.port)), { port: plugin.port, answered: true, signed: true, serving: 'herdr', core: null, webOpen: true })
+  assert.deepEqual(bare(byPort(found, app.port)), { port: app.port, answered: true, signed: true, serving: 'herdr-core', core: CORE, webOpen: true, boot_id: 'fake-boot' })
+  assert.deepEqual(bare(byPort(found, plugin.port)), { port: plugin.port, answered: true, signed: true, serving: 'herdr', core: null, webOpen: true, boot_id: 'fake-boot' })
   assert.deepEqual(byPort(found, plain.port), { port: plain.port, answered: true, signed: false })
-  assert.deepEqual(bare(byPort(found, locked.port)), { port: locked.port, answered: true, signed: true, serving: 'herdr-core', core: null, webOpen: false })
+  assert.deepEqual(bare(byPort(found, locked.port)), { port: locked.port, answered: true, signed: true, serving: 'herdr-core', core: null, webOpen: false, boot_id: 'fake-boot' })
   // 요청은 읽기(GET /api/health)뿐이고, 코어 이름은 herdr-core 를 보여 준다고 한 서버에만 한 번 더 묻는다. token 은 어디에도 실리지 않는다.
   assert.deepEqual(app.requests.map((r) => `${r.method} ${r.path}`), ['GET /api/health?scope=bridge', 'GET /api/health'])
   assert.deepEqual(plugin.requests.map((r) => `${r.method} ${r.path}`), ['GET /api/health?scope=bridge'])
@@ -496,7 +496,7 @@ test('끝에서 끝까지: 등록부로 찾은 앱 코어가 auto.json에 실리
   assert.equal((await core.snapshotRuntime()).absent, true)
 
   const found = await findOvis(process.platform, { XDG_CONFIG_HOME: join(home, '.config') }, { home, ports: [] })
-  assert.deepEqual(found.map(({ socket, socketReal, sessionEnv, why, ...o }) => o), [{ port, answered: true, signed: true, serving: 'herdr-core', core: CORE, webOpen: true, ...(app ? { app } : {}) }])
+  assert.deepEqual(found.map(({ socket, socketReal, sessionEnv, why, ...o }) => o), [{ port, answered: true, signed: true, serving: 'herdr-core', core: CORE, webOpen: true, boot_id: 'fake-boot', ...(app ? { app } : {}) }])
   const logs = []
   const stateDir = join(dir, 'auto-e2e')
   const r = await refreshAuto(stateDir, { detectFn: async () => ({ ...facts({ platform: process.platform, ovis: found }) }), onWriteError: (e) => logs.push(String(e)) })
@@ -548,9 +548,9 @@ test('끝에서 끝까지: 등록부로 찾은 앱 코어가 auto.json에 실리
     const calls = []
     core._setWindowOps({ appRunning: async (n) => { calls.push(['running?', n]); return true }, raiseApp: async (n) => { calls.push(['raise', n]); return 'raised' }, openWindowRunning: async () => { calls.push(['terminal']); return 'off' } })
     const got = await core.focus(`${CORE}/t1`, { seq: Date.now() })
-    assert.deepEqual(calls.filter((c) => c[0] === 'raise'), [['raise', APP]], '그 앱 창을 올리는 호출이 나간다')
-    assert.equal(calls.some((c) => c[0] === 'terminal'), false)
-    assert.equal(got.window, 'app_only')
+    // This fixture hides the bridge registry from the runtime: only the session's own socket is safe.
+    assert.deepEqual(calls, [['terminal']])
+    assert.equal(got.window, 'off')
     assert.deepEqual(C.touched().filter(([m]) => !['terminal.get', 'terminal.read'].includes(m)), [], '그 코어의 세션에는 아무것도 보내지 않았다')
   }
 })
@@ -644,7 +644,7 @@ test('등록부 지켜보기: 앱 서버가 등록부에 들어오거나(늦게 
 
 test('서버 확인(probeOvis): 답 없는 포트는 null, herdr 데스크를 보여 주는 서버에는 한 번만 묻는다', async () => {
   const s = await fake({ serving: 'herdr', pcCore: 'pccore' })
-  assert.deepEqual(await probeOvis(s.port, 2000), { port: s.port, answered: true, signed: true, serving: 'herdr', core: null, webOpen: true })
+  assert.deepEqual(await probeOvis(s.port, 2000), { port: s.port, answered: true, signed: true, serving: 'herdr', core: null, webOpen: true, boot_id: 'fake-boot' })
   assert.equal(s.requests.length, 1)
   const closed = await startFakeOvis({ serving: 'herdr-core', core: CORE })
   await closed.close()

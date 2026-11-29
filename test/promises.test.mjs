@@ -1,8 +1,11 @@
 // 약속 5개(놓치지 않는다·하나를 가리킨다·버리지 않는다·닿는다·모르면 모른다) 회귀 테스트. 실사용 DB는 쓰지 않는다(:memory:).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { openDb, getMeta } from '../src/db.mjs'
-import { computeBoard, markSeen, markUnseen, setPinned, setStashed, orderAttention, markReopened } from '../src/board/board.mjs'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { openDb, getMeta, setMeta } from '../src/db.mjs'
+import { computeBoard, markSeen, markUnseen, setPinned, setStashed, orderAttention, markReopened, skipNext } from '../src/board/board.mjs'
 import { collectOnce } from '../src/collector.mjs'
 import { setSettings, getSettings } from '../src/settings.mjs'
 
@@ -13,6 +16,11 @@ const pane = (ref, status, extra = {}) => ({
   pane_label: null, provider: status === 'shell' ? null : 'claude', status, attentionTimestamp: null, archived: false,
   fields: { lastStatus: status, requiresAttention: status === 'blocked' || status === 'done', attentionReason: null, lastUserMessageAt: null, title: ref },
 })
+const idlePane = (ref, fields = {}) => {
+  const p = pane(ref, 'idle')
+  p.fields = { ...p.fields, ...fields }
+  return p
+}
 // 상태를 바꿔 가며 쓰는 가짜 herdr 런타임
 function fakeRuntime(panes) {
   return {
@@ -144,6 +152,114 @@ test('order: 보드 응답의 order 첫 세션이 곧 다음 1건이다', () => 
   assert.deepEqual(b.order, [...b.columns.red, ...b.columns.yellow].map((c) => c.id))
 })
 
+test('순회: 손 든 세션 뒤에 입력 가능한 idle만 붙이고 전환 시각, id 순으로 정렬한다', () => {
+  const db = openDb(':memory:')
+  const rt = fakeRuntime(['working', 'idle', 'idle', 'blocked', 'done', 'idle', 'idle', 'idle', 'shell', 'idle', 'idle', 'idle']
+    .map((s, i) => pane(`main/w1:p${i + 1}`, s)))
+  rt.state.panes[9].provider = null
+  tick(db, rt, 0)
+  rt.state.panes[0] = pane('main/w1:p1', 'idle')
+  tick(db, rt, 0.1)
+  tick(db, rt, 0.2)
+  markSeen(db, 2, at(0.2)) // grey and carry share the same idle queue
+  setStashed(db, 6, true, at(0.2))
+  db.exec(`UPDATE session SET unreachable = 1 WHERE id = 7;
+    UPDATE session SET unreachable = 2 WHERE id = 8;
+    UPDATE session SET archived = 1 WHERE id = 11;
+    UPDATE session SET first_seen = '2026-11-01T00:00:00.000Z' WHERE id = 12`)
+  const b = board(db, 0.3)
+  assert.deepEqual(b.order, [4, 5, 2, 3, 1])
+  assert.equal(b.next.id, 4)
+  assert.equal(b.columns.grey[0].idle_since, at(0).toISOString())
+  assert.equal(b.columns.carry.find((c) => c.id === 1).idle_since, at(0.1).toISOString())
+  markSeen(db, 4, at(0.3))
+  markSeen(db, 5, at(0.3))
+  assert.equal(board(db, 0.3).next.id, 2)
+})
+
+test('순회 건너뛰기: 30분 경계, 새 상태·질문, 알림과 통계는 확인함과 독립적이다', async () => {
+  const { notifyPass } = await import('../src/notify.mjs')
+  const db = openDb(':memory:')
+  setSettings(db, { seen_snooze_min: 1, os_notify: 1 })
+  const rt = fakeRuntime([pane('main/w1:p1', 'idle')])
+  tick(db, rt, 0)
+  const stats = board(db, 0).stats
+  skipNext(db, 1, at(0))
+  tick(db, rt, 0.1)
+  assert.deepEqual(board(db, 30 - 1 / 60000).order, [])
+  assert.equal(board(db, 30).next.id, 1)
+  assert.equal(notifyPass(db, { now: at(0.1), send: assert.fail }), 0)
+  assert.deepEqual(board(db, 0.1).stats, stats)
+  // A new question within the skip window reappears immediately, not at expiry.
+  rt.state.panes[0] = pane('main/w1:p1', 'blocked')
+  tick(db, rt, 0.2)
+  assert.equal(board(db, 0.2).next.id, 1)
+  skipNext(db, 1, at(0.2))
+  tick(db, rt, 0.3)
+  const skipped = board(db, 0.3)
+  assert.equal(skipped.next, null)
+  assert.equal(skipped.columns.red[0].seen_at, null)
+  assert.equal(skipped.stats.raised, 1)
+  const sent = []
+  assert.equal(notifyPass(db, { now: at(0.3), send: (m) => sent.push(m) }), 1)
+  assert.equal(sent.length, 1)
+  rt.state.panes[0].attentionTimestamp = at(0.35).toISOString()
+  tick(db, rt, 0.4)
+  assert.equal(board(db, 0.4).next.id, 1)
+})
+
+test('기존 DB는 마지막 idle 관측 시각을 보존하고 다시 열어도 건너뛰기가 유지된다', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'whosup-idle-upgrade-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const path = join(dir, 'fixture.db')
+  let db = openDb(path)
+  const rt = fakeRuntime([pane('main/w1:p1', 'idle')])
+  tick(db, rt, 0)
+  tick(db, rt, 0.1)
+  db.exec('ALTER TABLE session DROP COLUMN idle_since; ALTER TABLE session DROP COLUMN skip_next_until')
+  db.close()
+  db = openDb(path)
+  assert.equal(board(db, 0.2).next.idle_since, at(0.1).toISOString())
+  skipNext(db, 1, at(0.2))
+  db.close()
+  db = openDb(path)
+  tick(db, rt, 0.3)
+  assert.equal(board(db, 0.3).next, null)
+  assert.equal(board(db, 30.2).next.idle_since, at(0.1).toISOString())
+  db.close()
+})
+
+test('idle→idle: 같은 관측은 시각·건너뛰기를 유지하고, 알려진 새 작업은 유휴 구간을 다시 연다', () => {
+  const run = (first, second) => {
+    const db = openDb(':memory:')
+    const rt = fakeRuntime([idlePane('main/w1:p1', first)])
+    tick(db, rt, 0)
+    skipNext(db, 1, at(0))
+    rt.state.panes = [idlePane('main/w1:p1', second)]
+    tick(db, rt, 0.2)
+    return { db, row: db.prepare('SELECT idle_since, skip_next_until FROM session WHERE id = 1').get(), board: board(db, 0.2) }
+  }
+  const same = run({ turn: 3, lastUserMessageAt: '2026-11-07T14:39:00Z' }, { turn: 3, lastUserMessageAt: '2026-11-07T14:39:00Z' })
+  assert.equal(same.row.idle_since, at(0).toISOString())
+  assert.ok(same.row.skip_next_until)
+  assert.equal(same.board.next, null)
+
+  const turn = run({ turn: 3, lastUserMessageAt: '2026-11-07T14:39:00Z' }, { turn: 4, lastUserMessageAt: '2026-11-07T14:39:00Z' })
+  assert.equal(turn.row.idle_since, at(0.2).toISOString())
+  assert.equal(turn.row.skip_next_until, null)
+  assert.equal(turn.board.next.id, 1)
+
+  const message = run({ turn: 3, lastUserMessageAt: '2026-11-07T14:39:00Z' }, { turn: 3, lastUserMessageAt: '2026-11-07T14:40:00Z' })
+  assert.equal(message.row.idle_since, at(0.2).toISOString())
+  assert.equal(message.row.skip_next_until, null)
+  assert.equal(message.board.next.id, 1)
+
+  const missing = run({ turn: 3, lastUserMessageAt: '2026-11-07T14:39:00Z' }, { turn: undefined, lastUserMessageAt: null })
+  assert.equal(missing.row.idle_since, at(0).toISOString())
+  assert.ok(missing.row.skip_next_until)
+  assert.equal(missing.board.next, null)
+})
+
 test('promise3: 이어서 할 것은 개수 제한 없이 모두 실린다', () => {
   const db = openDb(':memory:')
   const rt = fakeRuntime(Array.from({ length: 60 }, (_, i) => pane(`main/w1:p${i + 1}`, 'idle')))
@@ -174,8 +290,8 @@ test('promise3: 보관한 세션은 최근 닫힘으로 가고 되돌릴 수 있
 
 test('settings: 범위 밖 값은 저장하지 않고, 기본값은 PRD 수치다', () => {
   const db = openDb(':memory:')
-  assert.deepEqual(getSettings(db), { seen_snooze_min: 30, renotify_min: 15, renotify_max: 4, gone_misses: 3, stale_collect_sec: 30, closed_keep_days: 7, stale_days: 3, os_notify: 0, unreachable_ttl_h: 24, split_pct: 0, agent_cmd: process.env.AGENT_CMD || 'claude', front_app: process.env.FRONT_APP || '', click_target: 'terminal', core_target: 'app', desk_resume: 'on' })   // click_target: 세션을 여는 곳(기본 터미널 창), core_target: Herdr 앱 세션을 여는 곳(기본 Herdr 앱)
-  const r = setSettings(db, { renotify_min: 5, gone_misses: 0 })
+  assert.deepEqual(getSettings(db), { seen_snooze_min: 30, renotify_min: 15, renotify_max: 4, gone_misses: 3, stale_collect_sec: 30, closed_keep_days: 7, stale_days: 3, os_notify: 0, unreachable_ttl_h: 24, split_pct: 0, agent_cmd: process.env.AGENT_CMD || 'claude', front_app: process.env.FRONT_APP || '', click_target: 'terminal', core_target: 'app', core_app: '', win_shell: 'auto', desk_resume: 'on', reboot_resume: 'dry', reboot_resume_unattended: 'off', 'resume_auto:omo': 'off', 'resume_cmd:omo': 'omo --session {id}', 'resume_auto:grok': 'on', 'resume_cmd:grok': 'grok --resume {id}', 'resume_auto:agy': 'on', 'resume_cmd:agy': 'agy --conversation {id} --dangerously-skip-permissions', 'resume_auto:codex': 'on', 'resume_cmd:codex': 'codex --no-daemon resume {id}' })
+  const r = setSettings(db, { renotify_min: 5, closed_keep_days: 0 })
   assert.equal(r.ok, false)
   assert.equal(getSettings(db).renotify_min, 15, '하나라도 틀리면 아무것도 저장하지 않는다')
   assert.equal(getMeta(db, 'setting.renotify_min'), null)
@@ -211,7 +327,8 @@ test('promise4: macOS 알림은 기본 끔, 켜면 처음 1회 + 15분 간격 �
   const sent = []
   const send = (m) => sent.push(m)
   assert.equal(notifyPass(db, { now: at(0), send }), 0, '기본 끔')
-  setSettings(db, { os_notify: 1, stale_collect_sec: 600 }) // 1분 간격 수집을 공백으로 보지 않게
+  setSettings(db, { os_notify: 1 })
+  setMeta(db, 'setting.stale_collect_sec', 600) // 구 DB: 1분 간격 수집을 공백으로 보지 않게
   notifyPass(db, { now: at(0), prime: true, send })
   assert.equal(sent.length, 0, '첫 수집은 표시만')
   markSeen(db, board(db, 0.1).columns.yellow[0].id, at(0.1))

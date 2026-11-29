@@ -101,6 +101,20 @@ test('U0 /api/new: "~/폴더" 로 친 경로는 홈 아래 그 폴더로 열린�
   })
 })
 
+test('/api/new: 이번 세션에서만 명령을 바꾸고 다음 세션은 저장한 명령을 쓴다', async () => {
+  reset()
+  fake.add(agentTerm('t1', 'idle', { labels: SPACE }))
+  const db = openDb(':memory:'); await collectAll(db)
+  await withServer(db, async ({ post }) => {
+    const body = { session: 'core:spA', cwd: TILDE_DIR, raise: false }
+    assert.equal((await post('/api/new', { ...body, command: 'codex\nclaude' })).status, 400)
+    assert.equal(runs().length, 0)
+    assert.equal((await post('/api/new', { ...body, command: 'codex' })).status, 200)
+    assert.equal((await post('/api/new', body)).status, 200)
+    assert.deepEqual(fake.sent().map(([, cmd]) => cmd).filter(Boolean), ['codex', 'claude'])
+  })
+})
+
 test('U2c /api/new: raise:false 를 보내면 런타임에 그대로 넘겨 앱 창을 올리지 않는다(window skipped). 값이 없으면 예전 그대로 올린다', async () => {
   reset()
   fake.add(agentTerm('t1', 'idle', { labels: SPACE }))

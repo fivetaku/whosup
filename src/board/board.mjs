@@ -1,17 +1,20 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
-import { branchOf, coreContext, lastApiError, lastPrompt, paneContext, resumeTarget, warmContext } from './context.mjs'
+import { branchOf, contextTextFor, coreContext, lastApiError, lastAssistant, lastPrompt, paneContext, resumeTarget, warmContext } from './context.mjs'
 import { capsOf, deskLabelOf, deskOf, featuresOf } from '../runtime/index.mjs'
 import { getMeta } from '../db.mjs'
+import { capsOf as agentCapsOf } from './providers/index.mjs'
 import { getSettings } from '../settings.mjs'
 
 // 다른 세션에서 지금 살아 있는 대화 id(#9) — 이어서 열기가 그 대화를 두 번째 세션에서 열지 않게.
 const LIVE = ['working', 'blocked', 'done', 'idle']
 export function otherLiveSids(rows, exceptId) {
-  return new Set(rows.filter((r) => r.id !== exceptId && !r.archived && LIVE.includes(r.status) && r.provider_session).map((r) => r.provider_session))
+  // 끊긴 데스크의 옛 행(unreachable=2 — 꺼진 herdr 데스크 등)은 상태가 마지막 값에 멈춰 있을 뿐 살아 있지 않다(2026-11-29 운영 t1r·t3f 가 옛 herdr 행 때문에 자기 대화를 못 열었다).
+  return new Set(rows.filter((r) => r.id !== exceptId && !r.archived && r.unreachable !== 2 && LIVE.includes(r.status) && r.provider_session).map((r) => r.provider_session))
 }
-export const resumeFor = (rows, s, cmd) => resumeTarget(s, { exclude: otherLiveSids(rows, s.id), cmd })
+// cmd: 실행 명령(agent_cmd) 또는 설정 전체(getSettings — omo 게이트까지 본다).
+export const resumeFor = (rows, s, cmd) => resumeTarget(s, { exclude: otherLiveSids(rows, s.id), cmd: typeof cmd === 'object' && cmd ? cmd.agent_cmd : cmd, cfg: typeof cmd === 'object' ? cmd : null })
 
 export function startOfDay(now) {
   const d = new Date(now)
@@ -32,7 +35,7 @@ export function attentionState(s, now, snoozeMs, ttlMs = Infinity) {
   return 'snoozed'
 }
 
-// 순번 하나: 실패 → 입력 필요 → 답변 도착, 각 무리 안에서 오래 기다린 순. 다음 1건·Enter·숫자키·알림이 모두 이것을 쓴다(약속 2).
+// 실패 → 입력 필요 → 답변 도착. 알림과 순회가 이 우선순위를 공유한다.
 export function orderAttention(cards) {
   const rank = (c) => (c.status === 'blocked' ? (c.failed ? 0 : 1) : 2)
   return [...cards].sort((a, b) => rank(a) - rank(b) || (a.attention_since || '').localeCompare(b.attention_since || '') || a.id - b.id)
@@ -77,24 +80,25 @@ export function computeBoard(db, { now = new Date(), withContext = true } = {}) 
     const live = !['stopped', 'gone', 'shell'].includes(s.status) && !s.unreachable
     const ctx = live && ['blocked', 'done'].includes(s.status) ? (s.runtime === 'herdr' ? paneContext(desk, pane, s.status, now.getTime()) : coreContext(s)) : null
     const prompt = lastPrompt(s.provider_session, now.getTime())
+    // Claude 기록의 마지막 답(표시용). 화면 꼬리의 답이 잘렸거나 요약할 문장이 없을 때 대신 쓴다.
+    const transcriptAnswer = s.status === 'done' && s.provider === 'claude' ? lastAssistant(s.provider_session, now.getTime()) : null
     // 실패는 기록의 구조 표식이 먼저(I-5). 화면 정규식은 표식이 없는 공급자용으로 질문을 읽지 못한 blocked 세션에만 남는다(I-1).
     const apiErr = ['blocked', 'done'].includes(s.status) ? lastApiError(s.provider_session, now.getTime()) : null
     const lastAt = prompt?.at || s.last_user_msg_at || s.attention_since || null
-    const activityAt = lastAt || s.first_seen
     return {
       label: s.pane_label || null,
       branch: branchOf(s.cwd, now.getTime()),
       question: ctx?.question ?? null,
       ask_kind: ctx?.ask_kind ?? null, // approval | question (#17)
       last_say: ctx?.last_say ?? null,
+      // 카드 한 줄 요약: 질문 > 답의 첫 의미 문장 > 마지막 요청(context.mjs contextTextFor). 원문 필드는 그대로 둔다.
+      context_text: contextTextFor(s.status, { question: ctx?.question, last_say: ctx?.last_say, transcript_last_answer: transcriptAnswer?.text, last_prompt: prompt?.text }),
       failed: Boolean(ctx?.failed) || Boolean(apiErr && !ctx?.question),
       fail_kind: apiErr?.kind ?? null,
       last_prompt: prompt?.text ?? null,
-      resume: s.status === 'shell' ? resumeFor(sessions, s, cfg.agent_cmd) : null,
-      recent_prompt: s.status === 'shell' ? (resumeFor(sessions, s, cfg.agent_cmd)?.prompt ?? null) : null,
+      resume: s.status === 'shell' ? resumeFor(sessions, s, cfg) : null,
+      recent_prompt: s.status === 'shell' ? (resumeFor(sessions, s, cfg)?.prompt ?? null) : null,
       last_prompt_at: lastAt,
-      // 핀 고정 세션은 보관 후보로 표시하지 않는다(#13).
-      stale: !s.pinned_at && ['idle', 'stopped', 'unknown', 'shell'].includes(s.status) && now.getTime() - new Date(activityAt).getTime() > STALE_MS,
     }
   }
   const base = (s) => {
@@ -108,6 +112,8 @@ export function computeBoard(db, { now = new Date(), withContext = true } = {}) 
       desk: deskOf(s), desk_label: deskLabelOf(s), pane,
       caps: capsOf(s),
       ...(features ? { features } : {}),
+      // agent_caps = 그 에이전트를 창이 어디까지 읽고 다루나(providers/index.mjs). 에이전트를 아직 모르는 칸(셸·확인 전)에는 없다.
+      ...(s.provider ? { agent_caps: { ...agentCapsOf(s) } } : {}),
       project: s.project,
       title: s.title || '(제목 없음)',
       runtime: s.runtime,
@@ -115,6 +121,7 @@ export function computeBoard(db, { now = new Date(), withContext = true } = {}) 
       status: s.status,
       provider: s.provider,
       attention_since: s.attention_since,
+      idle_since: s.status === 'idle' ? s.idle_since || s.updated_at : null,
       last_user_msg_at: s.last_user_msg_at,
       seen_at: s.seen_at,
       pinned_at: s.pinned_at || null,
@@ -127,6 +134,8 @@ export function computeBoard(db, { now = new Date(), withContext = true } = {}) 
   const card = (s) => {
     /** @type {Record<string, any>} */
     const c = { ...base(s), ...contextOf(s) }
+    const activityAt = c.last_prompt_at || s.last_user_msg_at || s.attention_since || s.first_seen
+    c.stale = !s.pinned_at && ['idle', 'stopped', 'unknown', 'shell'].includes(s.status) && now.getTime() - new Date(activityAt).getTime() > STALE_MS
     const st = attentionState(s, now, snoozeMs, ttlMs)
     if (st === 'snoozed') c.snoozed_until = new Date(new Date(s.seen_at).getTime() + snoozeMs).toISOString()
     return c
@@ -143,6 +152,14 @@ export function computeBoard(db, { now = new Date(), withContext = true } = {}) 
   const seenToday = live.filter((s) => !shown.has(s.id) && s.seen_at && s.seen_at >= today)
   const carryAll = live.filter((s) => !shown.has(s.id) && !(s.seen_at && s.seen_at >= today))
     .sort((a, b) => a.runtime_ref.localeCompare(b.runtime_ref, 'en', { numeric: true }))
+  const grey = seenToday.map((s) => ({ kind: 'seen', ...card(s) }))
+  const carry = carryAll.map(card)
+  const idleIds = new Set(live.filter((s) => s.status === 'idle' && s.provider && !s.unreachable && !s.miss_count
+    && (s.runtime === 'herdr' || (s.runtime === 'herdr-core' && JSON.parse(s.fields_json).incarnation != null))).map((s) => s.id))
+  const idle = [...grey, ...carry].filter((c) => idleIds.has(c.id) && !c.stale)
+    .sort((a, b) => a.idle_since.localeCompare(b.idle_since) || a.id - b.id)
+  const skipped = new Set(live.filter((s) => s.skip_next_until > now.toISOString()).map((s) => s.id))
+  const queue = [...raisedCards, ...idle].filter((c) => !skipped.has(c.id))
 
   // 최근 닫힘: 사라진 세션은 closed_keep_days 안의 것만, 사용자가 보관한 세션은 기한 없이 — 들어간 문에서 나오는 문이
   // 7일 뒤 잠기면 안 된다(약속 3, I-2).
@@ -150,21 +167,21 @@ export function computeBoard(db, { now = new Date(), withContext = true } = {}) 
   const closed = db.prepare(`SELECT * FROM session WHERE (archived = 1 AND status = 'gone' AND updated_at >= ?) OR (archived = 0 AND stashed_at IS NOT NULL)
     ORDER BY COALESCE(stashed_at, updated_at) DESC`).all(keepFrom)
     .map((s) => ({ ...base(s), closed_at: s.stashed_at || s.updated_at, reason: s.stashed_at && !s.archived ? 'stashed' : 'gone',
-      resume: withContext && s.archived ? resumeFor(sessions, s, cfg.agent_cmd) : null }))
+      resume: withContext && s.archived ? resumeFor(sessions, s, cfg) : null }))
 
   return {
     stats: todayStats(db, now),
     now: now.toISOString(),
     today,
-    next: raisedCards[0] || null,
-    order: raisedCards.map((c) => c.id),
+    next: queue[0] || null,
+    order: queue.map((c) => c.id),
     columns: {
       red,
       yellow,
       snoozed: snoozed.map(card),
       green: green.map(card),
-      grey: seenToday.map((s) => ({ kind: 'seen', ...card(s) })),
-      carry: carryAll.map(card),
+      grey,
+      carry,
     },
     closed,
     carry_total: carryAll.length,
@@ -179,6 +196,12 @@ const rowOf = (db, id) => {
   const row = db.prepare('SELECT * FROM session WHERE id = ?').get(id)
   if (!row) throw new Error(`no session ${id}`)
   return row
+}
+
+// 순회에서만 30분 미룬다. 확인함·알림·주의 통계는 건드리지 않는다.
+export function skipNext(db, sessionId, now = new Date()) {
+  const until = new Date(now.getTime() + 30 * 60000).toISOString()
+  return db.prepare('UPDATE session SET skip_next_until = ? WHERE id = ? AND archived = 0').run(until, sessionId).changes > 0
 }
 
 // 확인함 = 알림을 seen_snooze_min 동안 미룬다. 그 뒤에도 손 든 상태면 다시 올라온다.

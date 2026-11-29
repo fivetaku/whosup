@@ -42,13 +42,13 @@ const autoconfOf = (show, over = {}) => ({
 })
 const settle = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)) }
 
-async function boot({ board, autoconf, stored = {}, dirs = {}, postReply = () => null }) {
+async function boot({ board, autoconf, stored = {}, dirs = {}, postReply = () => null, health = {} }) {
   const state = { board, autoconf, posts: [], focused: true, visibility: 'visible', media: () => false, timers: [], intervals: [], held: null, listeners: {}, winListeners: {} }
   const els = { firstrun: fakeEl('firstrun', { hidden: true }), notice: fakeEl('notice', { hidden: true }), stamp: fakeEl('stamp', { hidden: true }) }
   const newBtn = fakeEl('[data-new]')
   const document = {
     documentElement: fakeEl('html'), body: fakeEl('body'), title: '', get visibilityState() { return state.visibility }, activeElement: null, hasFocus: () => state.focused, contains: () => false,
-    getElementById: (id) => (els[id] ||= fakeEl(id)), querySelector: (sel) => (sel === '[data-new]' ? newBtn : null), querySelectorAll: () => [],
+    getElementById: (id) => (els[id] ||= fakeEl(id)), querySelector: (sel) => (sel === '[data-new]' ? newBtn : sel === '[data-create]' && els.peek?.innerHTML.includes('data-create') ? fakeEl('button') : null), querySelectorAll: () => [],
     addEventListener: (type, fn) => (state.listeners[type] ||= []).push(fn),
   }
   const localStorage = new FakeStorage()
@@ -63,7 +63,7 @@ async function boot({ board, autoconf, stored = {}, dirs = {}, postReply = () =>
       if (state.held) return new Promise((done) => state.held.push(() => done(reply(body))))   // 응답이 늦게 온다(시험이 풀어 준다)
       return reply(body)
     }
-    if (path.startsWith('/api/health')) return reply({ targets: [{ key: 'main', label: 'main' }] })
+    if (path.startsWith('/api/health')) return reply({ targets: [{ key: 'main', label: 'main' }], ...health })
     if (path.startsWith('/api/folders')) return reply({ recent: [], home: '/home/u' })
     if (path.startsWith('/api/dirs')) { const p = new URL(path, 'http://x').searchParams.get('path'); return reply(dirs[p] || { ok: false, message: 'ENOENT' }) }
     return reply({})
@@ -76,7 +76,7 @@ async function boot({ board, autoconf, stored = {}, dirs = {}, postReply = () =>
   // 가짜 클릭: sel 에 맞는 요소(dataset 을 가진)를 누른 것으로 친다
   const click = (sel, dataset = {}) => fire('click', { target: { closest: (s) => (s === sel ? { dataset } : null) }, stopPropagation() {} })
   const key = (k, sel = null) => { const e = { key: k, prevented: false, target: { closest: (q) => (sel && q.split(',').includes(sel) ? {} : null) }, preventDefault() { e.prevented = true } }; return fire('keydown', e).then(() => e) }
-  return { state, els, localStorage, api, click, key, fire, el: (id) => document.getElementById(id), newBtn }
+  return { state, els, localStorage, api, click, key, fire, el: (id) => document.getElementById(id), newBtn, doc: document }
 }
 
 // ── CSS 를 규칙으로 읽어, 어떤 상황의 .acts(세션 상자 단추 묶음)에 실제로 걸리는 값을 계산한다 ──────────────────
@@ -99,10 +99,11 @@ function cssRules(src) {
   walk(src.replace(/\/\*[\s\S]*?\*\//g, ''), [])
   return out
 }
-// sit: { strip: 세션 띠의 폭, html: [html 의 class], cell: [세션 상자의 class], has: [상자 안에 있는 것], hover: 마우스·포커스가 상자에 있는지 }
+// sit: { strip: 세션 띠의 폭, html: [html 의 class], cell: [세션 상자의 class], has: [상자 안에 있는 것], hover: 마우스·포커스가 상자에 있는지, touch: 마우스가 없는 기기((hover:none)) }
 function actsStyle(sit) {
   const s = { strip: 1000, html: [], cell: [], has: [], hover: false, ...sit }
   const atOk = (a) => {
+    if (a === '@media (hover:none)') return Boolean(s.touch)
     const m = a.match(/^@container strip \((max|min)-width:(\d+)px\)$/)
     assert.ok(m, `.acts 규칙이 시험이 모르는 조건 안에 있다: ${a}`)
     return m[1] === 'max' ? s.strip <= Number(m[2]) : s.strip >= Number(m[2])
@@ -181,14 +182,14 @@ test('F6: 박아 둔 이름(node·osascript)과 툴팁에만 있던 문구를 �
   assert.ok(h.includes('&lt;b&gt;T&amp;amp;&lt;/b&gt;')); assert.doesNotMatch(h, /<b>/); assert.doesNotMatch(h, /title=/)
   assert.ok(h.includes(esc(n.summary)) && h.includes(esc(I18N.en.rwHow)))
   // 자리: <details>(마우스·터치·키보드로 펼친다)이고 끊김 표시(#stamp)와 다른 요소다
-  assert.match(html, /<details class="notice" id="notice" hidden><\/details>\n\s+<section class="hero" id="hero">/)
+  assert.match(html, /<details class="notice" id="notice" hidden><\/details>\n(?:\s+<section class="reboot" id="reboot" hidden><\/section>\n)?\s+<section class="hero" id="hero">/)   // 재부팅 복구 띠(평소 숨김)만 사이에 올 수 있다
   assert.match(html, /<div class="caps stamp off" id="stamp" hidden><\/div>/)
   // 모양: 빨강(--fail)도 강조 주황(--accent)도 쓰지 않고, 좁은 폭에서 줄을 바꾼다(자르지 않는다)
   const rules = css.match(/\.notice[^{}]*\{[^{}]*\}/g).join('\n')
   assert.doesNotMatch(rules, /--fail|--accent|#d4382e|#c0392b/)
   assert.doesNotMatch(rules, /text-overflow|white-space:nowrap|max-width:\d+vw|overflow:hidden/)
   assert.match(rules, /\.notice summary\{[^}]*flex-wrap:wrap/)
-  assert.match(css, /main\{[^}]*grid-template-rows:auto auto 1fr/); assert.match(css, /main>\.hero\{grid-row:2\}main>\.strip\{grid-row:3\}/)
+  assert.match(css, /main\{[^}]*grid-template-rows:auto auto 1fr/); assert.match(css, /main\{grid-template-rows:auto auto auto 1fr\}main>\.reboot\{grid-row:2\}main>\.hero\{grid-row:3\}main>\.strip\{grid-row:4\}/)   // 알림 줄 · 재부팅 복구 띠(평소 숨김) · 머리 · 판
 })
 
 test('F6 화면: raise_warning 이 오면 안내 줄이 보이고(끊김 표시는 그대로 숨김), 없어지면 접히고 숨는다. 값이 아직 없는 서버여도 깨지지 않는다', async () => {
@@ -321,6 +322,34 @@ test('F11 화면: 빈 세션뿐인 판 — 안내를 마치기 전에는 말하�
   // 강조는 한 곳: 주황 점은 다음 줄(.nextline i)의 것이고 조용한 줄에서는 회색이다. 다음에 할 일 줄은 조용한 줄이 아니다.
   assert.match(css, /\.nextline i\{[^}]*background:var\(--accent-soft\)/); assert.match(css, /\.nextline\.quiet i\{background:var\(--faint\)\}/)
   assert.doesNotMatch(css.match(/\.nextline\.todo[^{}]*\{[^{}]*\}/g).join(''), /--fail|background/)
+})
+
+test('유휴 다음 세션은 질문으로 표시하지 않고 유휴 시각을 쓰며 확인함 단추가 없다', async () => {
+  const idle = card(1, 'idle', { idle_since: '2026-11-14T02:43:00Z', last_prompt_at: '2026-11-14T02:00:00Z' })
+  const p = await boot({ board: boardOf([idle], { next: idle, order: [1] }), autoconf: autoconfOf(false) })
+  const hero = p.el('hero').innerHTML
+  const idleRe = I18N.en.idle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  assert.match(hero, new RegExp(`<span class="qq" title="${idleRe}[^"]*">${idleRe} `))   // 잘려도 title 에 전체 글(M-11)
+  assert.match(hero, /class="w">17<small>/)
+  assert.doesNotMatch(hero, /data-seen=/)
+  assert.match(p.el('strip').innerHTML, /class="t">17<small>/)
+  const e = { key: ']', code: 'BracketRight', altKey: true, target: { closest: () => null }, preventDefault() {} }
+  await p.fire('keydown', e)
+  assert.deepEqual(p.state.posts.map(({ path, body }) => [path, body.id]), [['/api/open', 1]])
+})
+
+test('꺼진 데스크: 켜기는 다음 줄이 아니라 데스크 줄 아래 따로 있고, 읽기 전용이면 이름만 보인다', async () => {
+  const on = card(1, 'working'), off = card(2, 'shell', { desk: 'air', desk_label: 'air', off: true })
+  const p = await boot({ board: boardOf([on, off]), autoconf: autoconfOf(false) })
+  const hero = p.el('hero').innerHTML
+  assert.ok(hero.includes(I18N.en.noWait), '다음 줄은 기다리는 세션이 없다고만 말한다')
+  assert.doesNotMatch(hero, /data-desk-start/, '꺼진 데스크 켜기는 다음에 할 일이 아니다')
+  const strip = p.el('strip').innerHTML
+  assert.ok(strip.includes(`<div class="offrow caps"><em>${I18N.en.offTitle}</em><span>1</span><button class="deskbtn" data-desk-start="air">${I18N.en.deskOn} air</button></div>`))
+  assert.ok(strip.indexOf('class="offrow') > strip.lastIndexOf('class="desk caps'), '켜기 줄은 켜진 데스크 줄들 아래')
+  const ro = await boot({ board: boardOf([on, off], { readonly: true }), autoconf: autoconfOf(false) })
+  assert.doesNotMatch(ro.el('strip').innerHTML + ro.el('hero').innerHTML, /data-desk-start/, '읽기 전용은 켤 수 없다')
+  assert.ok(ro.el('strip').innerHTML.includes('<span>air</span>'))
 })
 
 test('F11 화면: 아주 좁은 화면(머리줄 단추가 "+"만 보일 때)에서는 다음에 할 일이 그 단추를 보이는 글자대로 가리킨다', async () => {
@@ -529,4 +558,108 @@ test('F15: 알림 띠는 오른쪽 아래에 뜨고, 보드가 화면에 보이�
 
 test('F15: 경로 입력란은 맞춤법 검사를 끈다', () => {
   assert.match(script, /<input class="in" id="cwd"[^>]* spellcheck="false"[^>]*>/)
+})
+
+test('owner board: works like a local board but never requests a tab, raises a window or starts the Ovis app', async () => {
+  const board = boardOf([card(7, 'idle'), card(8, 'idle', { runtime: 'herdr-core' }), card(9, 'idle', { runtime: 'ovis' })], { remote: true, owner_work: true })
+  const dirs = { '/home/u': { ok: true, path: '/home/u', home: '/home/u', dirs: ['work'] }, '/home/u/work': { ok: true, path: '/home/u/work', home: '/home/u', dirs: [] } }
+  const p = await boot({ board, dirs, autoconf: autoconfOf(false), health: { ovis_app: { installed: true } } })
+  assert.equal(p.newBtn.hidden, false)
+  // 앱(herdr-core) 세션은 보드 안 창으로 열리고, 창이 없는 런타임만 누를 수 없다
+  assert.match(p.el('strip').innerHTML, /data-open="8"/)
+  assert.match(p.el('strip').innerHTML, /data-inert="9"/)
+  assert.doesNotMatch(p.el('strip').innerHTML, /data-open="9"/)
+  assert.match(p.el('strip').innerHTML, /data-act="pin"/)
+  await p.click('[data-new]')
+  assert.match(p.el('peek').innerHTML, /session-command/)
+  assert.doesNotMatch(p.el('peek').innerHTML, /data-start-ovis/)
+  await p.click('[data-browse]', { browse: '/home/u/work' })
+  await p.key('Enter')
+  assert.deepEqual(p.state.posts, [{ path: '/api/new', body: { cwd: '/home/u/work', session: 'main', raise: false } }])
+  await p.click('[data-act]', { act: 'pin', id: '7' })
+  assert.deepEqual(p.state.posts.at(-1).path, '/api/pin')
+  assert.ok(p.state.posts.every((x) => x.body.raise === false))
+  const posted = p.state.posts.length
+  p.state.board = { ...board, readonly: true }; await p.api.refresh()
+  assert.equal(p.newBtn.hidden, true)
+  await p.click('[data-create]')
+  assert.equal(p.state.posts.length, posted)
+})
+
+test('끊김·수집 지연 표시는 좁은 화면에서 잘려도 title 로 전체 글을 읽을 수 있다(원문 오류가 없어도 비지 않는다)', async () => {
+  const cards = [card(1, 'working')]
+  const p = await boot({ board: boardOf(cards, { health: { stale: true, age_sec: 900, ok_at: '2026-11-14T02:45:00Z', error: null } }), autoconf: autoconfOf(false) })
+  const st = p.el('stamp')
+  assert.equal(st.hidden, false); assert.ok(st.textContent, 'stale text')
+  assert.equal(st.title, st.textContent)
+  // 원문 오류가 있으면 전체 글 뒤에 붙인다
+  p.state.board = boardOf(cards, { health: { stale: true, age_sec: 900, ok_at: '2026-11-14T02:45:00Z', error: 'herdr: socket closed' } })
+  await p.api.refresh(); await settle()
+  assert.equal(st.title, `${st.textContent}\nherdr: socket closed`)
+  // 서버에 닿지 못하면(보드를 내림) 머리줄 글 전체가 title 이다
+  Object.defineProperty(p.state, 'board', { get() { throw new Error('Load failed') } })
+  await p.api.refresh(); await settle()
+  assert.ok(st.textContent.includes('Load failed'), st.textContent)
+  assert.equal(st.title, st.textContent)
+})
+
+test('터치 기기(hover:none): 세션 상자의 단추는 마우스·포커스 없이도 보인다 — 좁은 띠에서는 윗줄(상태·경과 시간)을 덮지 않게 상자 맨 아래 제 줄에', () => {
+  const wide = actsStyle({ strip: 1000, touch: true })
+  assert.deepEqual([wide.display, wide.position, wide.left, wide.bottom], ['flex', 'absolute', '14px', '14px'], '보통 띠는 비워 둔 아래 띠 그대로')
+  for (const sit of [{ strip: 420, touch: true }, { strip: 639, touch: true, has: ['resume'] }, { strip: 420, touch: true, hover: true }]) {
+    const a = actsStyle(sit), at = JSON.stringify(sit)
+    assert.equal(a.display, 'flex', at)
+    assert.equal(a.position, 'static', `${at}: 윗줄 오른쪽에 띄우면 상태·경과 시간 글자를 덮는다`)
+    assert.equal(a.order, '9', `${at}: 상자 맨 아래 줄`)
+  }
+})
+
+test('설정 패널이 열려 있을 때 패널 밖의 세션 상자를 누르면 패널만 닫는다 — 세션 창이 패널 뒤에 열려 가려지지 않게', async () => {
+  const p = await boot({ board: boardOf([card(1, 'blocked')]), autoconf: autoconfOf(false) })
+  await p.click('[data-settings]')
+  assert.equal(p.el('peek').classList.contains('on'), true, '설정 패널이 열렸다')
+  const before = p.state.posts.length
+  await p.fire('click', { target: { closest: (s) => (s === '[data-open]' ? { dataset: { open: '1' }, closest: () => null } : null) }, stopPropagation() {} })
+  assert.equal(p.el('peek').classList.contains('on'), false, '패널이 닫힌다')
+  assert.deepEqual(p.state.posts.slice(before).map((x) => x.path), [], '세션은 열지 않는다')
+  // 패널이 닫힌 뒤 다시 누르면 연다
+  await p.fire('click', { target: { closest: (s) => (s === '[data-open]' ? { dataset: { open: '1' }, closest: () => null } : null) }, stopPropagation() {} })
+  assert.ok(p.state.posts.slice(before).some((x) => x.path === '/api/open'), JSON.stringify(p.state.posts.slice(before)))
+})
+
+test('새 세션 패널이 창 옆에 열려 있어도 창에서 누른 Enter·Esc·N·숫자는 창의 것이다 — 세션을 열거나 패널을 닫거나 바꾸지 않는다(QA DX-3)', async () => {
+  const dirs = { '/home/u': { ok: true, path: '/home/u', home: '/home/u', dirs: ['work'] }, '/home/u/work': { ok: true, path: '/home/u/work', home: '/home/u', dirs: [] } }
+  const p = await boot({ board: boardOf([card(1, 'shell')]), autoconf: autoconfOf(false), dirs })
+  await p.click('[data-new]'); await p.click('[data-browse]', { browse: '/home/u/work' })
+  const panel = p.el('peek').innerHTML
+  for (const k of ['Enter', 'Escape', 'n', '1']) assert.equal((await p.key(k, '.pop')).prevented, false, `창의 ${k} 를 가로채지 않는다`)
+  assert.equal(p.el('peek').classList.contains('on'), true, '패널은 열린 채')
+  assert.equal(p.el('peek').innerHTML, panel, '패널이 바뀌지 않는다')
+  assert.deepEqual(p.state.posts.map((x) => x.path), [], '창의 키로 세션을 열지 않는다')
+  // 패널 안(창 밖)의 Enter 는 예전처럼 연다
+  await p.key('Enter')
+  assert.deepEqual(p.state.posts.map((x) => x.path), ['/api/new'])
+})
+
+test('설정·새 세션 패널을 닫으면(X·Esc) 포커스가 연 자리(세션 창의 터미널)로 돌아간다 — 열린 동안에도 N 이 패널을 바꾸지 않는다(QA DX-4)', async () => {
+  const p = await boot({ board: boardOf([card(1, 'shell')]), autoconf: autoconfOf(false) })
+  // 세션 창 터미널의 입력란: 포커스를 받으면 문서의 activeElement 가 된다
+  const term = { isConnected: true, getClientRects: () => [{}], closest: (q) => (q.split(',').includes('.pop') ? {} : null), focus() { p.doc.activeElement = term } }
+  for (const open of ['[data-settings]', '[data-new]']) for (const close of ['x', 'Escape']) {
+    const at = `${open} ${close}`
+    term.focus(); await p.fire('focusin', { target: term })
+    await p.click(open)
+    p.doc.activeElement = p.doc.body   // WebKit: 단추를 눌러도 단추에 포커스가 가지 않고 BODY 로 떨어진다
+    const panel = p.el('peek').innerHTML
+    assert.equal((await p.key('n')).prevented, false, `${at}: 열린 동안 N 은 보드 단축키가 아니다`)
+    assert.equal(p.el('peek').innerHTML, panel, `${at}: 열려 있던 패널이 그대로다`)
+    if (close === 'x') await p.click('[data-close]'); else await p.key('Escape')
+    assert.equal(p.el('peek').classList.contains('on'), false, `${at}: 닫혔다`)
+    assert.equal(p.doc.activeElement, term, `${at}: 포커스가 세션 창으로 돌아왔다`)
+  }
+  // 닫을 때 포커스가 이미 패널 밖 다른 곳에 있으면 건드리지 않는다
+  const other = { focus() { p.doc.activeElement = other } }
+  await p.click('[data-new]'); other.focus(); await p.click('[data-close]')
+  assert.equal(p.doc.activeElement, other)
+  assert.deepEqual(p.state.posts.map((x) => x.path), [])
 })

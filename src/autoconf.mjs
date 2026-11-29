@@ -16,7 +16,7 @@ import { homedir, release } from 'node:os'
 import { join } from 'node:path'
 import { desktopSession, diagnose, which, winSessionNo } from '../scripts/doctor.mjs'
 import * as herdr from './runtime/herdr.mjs'
-import { paneUrlTemplate, profileFeatures } from './runtime/ovis.mjs'
+import { installedApp as installedOvisApp, paneUrlTemplate, profileFeatures } from './runtime/ovis.mjs'
 import { platform } from './platform.mjs'
 
 export const AUTO_FILE = 'auto.json'
@@ -94,7 +94,7 @@ export function laneTerminal(f) {
     const why = remoteWhy(f)
     if (why) return [item('L4', 'front_app', 'off', `remote (${why}): windows would not show, raising is off`)]
     if (f.tools?.wt) return [item('L4', 'front_app', 'Windows Terminal', `wt.exe found at ${f.tools.wt}`)]
-    return [item('L4', 'front_app', undefined, 'wt.exe not on PATH: default PowerShell window')]
+    return [item('L4', 'front_app', undefined, 'wt.exe not on PATH: Windows default terminal')]
   }
   if (p === 'darwin') {
     const why = remoteWhy(f)
@@ -257,13 +257,19 @@ export function summarize(f, lanes, cores = coreProfiles(f)) {
     os: f.platform,
     desktop: get('desktop')?.value ?? null,
     terminal: get('front_app')?.value ?? null,
+    terminal_showing: f.terminal?.showing || null,
     herdr: f.herdr ? { found: Boolean(f.herdr.found), version: f.herdr.version || null, sessions: (f.herdr.sessions || []).filter((s) => s.status === 'running').map((s) => s.name) } : null,
     herdr_core: f.herdrCore ? { running: Boolean(f.herdrCore.running), view_only: read.some((c) => c.name === scope.base) } : null,
     cores: read.map((c) => ({ name: c.name, app: c.app || null, web: Boolean(c.url) })),
-    herdr_app: f.herdrApp ? { found: Boolean(f.herdrApp.found) } : null,
+    herdr_app: f.herdrApp ? { found: Boolean(f.herdrApp.found), installed: f.herdrApp.installed ?? Boolean(f.herdrApp.found), running: f.herdrApp.running ?? null } : null,
+    ovis_app: f.ovisApp ?? null,
     ovis: lanes.filter((l) => l.lane === 'L7' && (l.key.startsWith('open_url:') || l.key.startsWith('ovis_candidate:'))).map((l) => {
       const port = Number(/:(\d+)\//.exec(l.value || '')?.[1] || l.key.split(':')[1])
-      return l.value ? { port, session: l.key.slice('open_url:'.length), url: l.value, confirmed: true, reason: l.reason } : { port, session: null, url: null, confirmed: false, reason: l.reason }
+      const endpoint = (f.ovis || []).find((o) => o.port === port && o.signed)
+      // A signed, open herdr bridge is not evidence of a desk. Offer manual binding only
+      // when its owner is unknown (never override conflicting socket/session evidence).
+      const manual = !l.value && endpoint?.serving === 'herdr' && endpoint.webOpen === true && !endpoint.socket && !endpoint.sessionEnv
+      return l.value ? { port, session: l.key.slice('open_url:'.length), url: l.value, confirmed: true, reason: l.reason } : { port, session: null, url: null, confirmed: false, reason: l.reason, ...(manual ? { manual_url: ovisUrl(port), boot_id: endpoint.boot_id } : {}) }
     }),
     agent: get('agent_cmd')?.value ?? null,
     options: optionsOf(f, get('desktop')?.value !== false),
@@ -280,10 +286,10 @@ export function optionsOf(f, desktop = true) {
     const names = [...new Set([showing, ...(f.terminal?.installed || []), f.terminal?.current].filter(Boolean))]
     terminal_apps = names.map((name) => ({ name, showing: name === showing, opens_new: Boolean(herdr.openerFor(name, 'x', 'herdr')) }))
   } else if (desktop && f.platform === 'win32') {
-    terminal_apps = [...(f.tools?.wt ? [{ name: 'Windows Terminal', showing: false, opens_new: true }] : []), { name: 'PowerShell', showing: false, opens_new: true }]
+    terminal_apps = [...(f.tools?.wt ? [{ name: 'Windows Terminal', showing: false, opens_new: true }] : []), { name: 'default', showing: false, opens_new: true }]
   }
   const a = f.agents || {}
-  return { terminal_apps, agents: ['claude', 'codex'].filter((k) => a[k]) }
+  return { terminal_apps, agents: ['claude', 'codex'].filter((k) => a[k]), ...(f.platform === 'win32' ? { win_shells: ['powershell', 'pwsh'].filter((k) => f.tools?.[k]) } : {}) }
 }
 
 // ── 실제 환경에서 입력 모으기 ──
@@ -330,7 +336,7 @@ export async function probeOvis(port, timeoutMs = 800) {
   let core = null
   // 코어 이름은 scope 없는 /api/health 에만 있다. herdr-core 를 보여 준다고 한 서버에만 한 번 더 묻는다.
   if (serving === 'herdr-core') { try { core = ovisCoreName(await get('/api/health')) } catch {} }
-  return { port, answered: true, signed: true, serving, core, webOpen: ovisOpensInBrowser(bridge) }
+  return { port, answered: true, signed: true, serving, core, webOpen: ovisOpensInBrowser(bridge), boot_id: bridge.web_ui.boot_id }
 }
 // ── ovis 브리지 등록부: 서버마다 <설정 폴더>/bridges/<해시>.json 을 남긴다(오비스 server/bridge.ts registerBridge) ──
 // 데스크톱 앱의 서버는 임의 포트에서 들어서 기본 포트 범위로는 찾지 못한다. 여기서는 포트 후보만 얻는다 — 그 포트의 서버가
@@ -527,18 +533,22 @@ export function coreScopeOf(env = process.env) {
 }
 export async function detect({ env = process.env } = {}) {
   const p = platform()
-  const [d, term, ovis, free] = await Promise.all([
+  const herdrAppName = env.HERDR_APP_NAME || 'Herdr'
+  const [d, term, ovis, free, herdrRunning, ovisRunning] = await Promise.all([
     diagnose(),
     p === 'darwin' ? herdr.detectTerminal().catch(() => null) : null,
     findOvis(p, env),
     freePort(Number(env.PORT) || 4790),
+    herdr.appRunning(herdrAppName), herdr.appRunning('Ovis'),
   ])
   const projectsDir = env.CLAUDE_PROJECTS_DIR || join(homedir(), '.claude', 'projects')
   // 데스크 소켓의 푼 경로(socketReal): ovis 서버의 HERDR_SOCKET 과 같은 소켓인지 볼 때 쓴다(laneOvis — 링크가 낀 경로도 같게 읽는다).
   if (d.herdr?.sessions) d.herdr.sessions = d.herdr.sessions.map((s) => (s.socket ? { ...s, socketReal: realOf(s.socket) } : s))
   return {
     platform: p, release: release(), env, coreScope: coreScopeOf(env),
-    node: d.node, herdr: d.herdr, herdrCore: d.herdrCore, herdrApp: d.herdrApp, tools: d.tools,
+    node: d.node, herdr: d.herdr, herdrCore: d.herdrCore, tools: d.tools,
+    herdrApp: { ...d.herdrApp, running: herdrRunning, installed: Boolean(herdrRunning || d.herdrApp.found || (p === 'darwin' && validAppName(herdrAppName) && [join('/Applications', `${herdrAppName}.app`), join(homedir(), 'Applications', `${herdrAppName}.app`)].some(existsSync))) },
+    ovisApp: { installed: Boolean(ovisRunning || installedOvisApp(p, env)), running: ovisRunning },
     terminal: p === 'darwin' ? { showing: term?.front_app ?? null, installed: macApps(), current: terminalOfEnv(env) } : null,
     ovis,
     agents: { claude: which('claude', env), codex: which('codex', env), projectsDir: existsSync(projectsDir) ? projectsDir : null },

@@ -6,6 +6,8 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { herdrCommand } from '../runtime/herdr.mjs'
 import * as core from '../runtime/core.mjs'
+import { ID_RE, RESOLVERS, claudeHasConversation } from '../runtime/sessions.mjs'
+import { getSettings } from '../settings.mjs'
 
 const cache = new Map()
 // 뒤에서 새로 읽는 중인 키. 그동안은 옛 값을 그대로 준다(동기 실행으로 서버를 멈추지 않게).
@@ -146,6 +148,55 @@ export function extractLastSay(text) {
     out.push(l.trim())
   }
   return out.join(' ').replace(/\s+/g, ' ').trim().slice(0, 200) || null
+}
+
+// ── 후즈업용 문맥 정규화 ───────────────────────────────────────
+// 원본 화면·transcript를 그대로 카드나 알림에 노출하지 않고, 현재 상태에서 사람이 다음에 할 일을
+// 판단하는 데 필요한 한 줄만 만든다. 상태 판정·attention 순서·DB 값은 이 함수에 들어오지 않는다.
+const META_LINE = /^(?:⏱|estimated?\b|예상\s*소요)/i
+const FENCE = /```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g
+const stripDecor = (line) => line
+  .replace(/^\s*(?:>\s*)+/, '')
+  .replace(/^\s*(?:[-*+]\s+|\d+[.)]\s+|\[[ xX]\]\s+)/, '')
+  .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+  .replace(/`([^`]*)`/g, '$1')
+  .replace(/(\*\*|__|~~)(.+?)\1/g, '$2')
+  .replace(/(^|[^\w*])\*([^*\n]+?)\*(?!\w)/g, '$1$2')
+  .replace(/<[^>]+>/g, '')
+  .replace(/\s+/g, ' ')
+  .trim()
+
+/** 답변 원문에서 후즈업 카드용 첫 의미 문장을 만든다. 실패하면 빈 문자열을 돌려 fallback을 허용한다. */
+export function summarizeAnswer(text, max = 160) {
+  const source = String(text ?? '').replace(/\r/g, '').replace(FENCE, '\n')
+  // 의미 있는 줄만 모아 잇는다. 문장 부호 없이 끝난 줄(목록 항목)은 ' · '로 잇는다.
+  let joined = ''
+  for (const raw of source.split('\n')) {
+    const line = raw.trim()
+    if (!line || META_LINE.test(line) || /^#{1,6}(?:\s|$)/.test(line) || /^\|/.test(line) || /^[-*_](?:\s*[-*_]){2,}$/.test(line)) continue
+    const plain = stripDecor(line)
+    if (!plain || META_LINE.test(plain) || !/[\p{L}\p{N}]/u.test(plain)) continue
+    joined = !joined ? plain : `${joined}${/[.!?。！？]$/u.test(joined) ? ' ' : ' · '}${plain}`
+    if (Array.from(joined).length > max * 2) break
+  }
+  // 첫 문장만 고르면 '네, 끝났습니다.'·'전체 테스트 결과가 나왔습니다.'처럼 무엇인지가 빠진 카드가 됐다(2026-11-29 실측).
+  // 앞의 맞장구 문장은 뒤에 내용이 있을 때만 건너뛰고, 나머지는 문장을 이어 max 자 안에 담는다(넘치면 …).
+  const rest = joined.replace(ACK_LEAD, '')
+  const out = Array.from(rest && rest !== joined ? rest : joined)
+  return out.length <= max ? out.join('') : `${out.slice(0, Math.max(1, max - 1)).join('').trimEnd()}…`
+}
+const ACK_LEAD = /^(?:네|예|넵|응|좋아요|좋습니다|알겠습니다|물론(?:입니다)?|ok(?:ay)?|sure|yes|got it|done)(?:[\s,]+(?:다 )?(?:끝났습니다|완료(?:했습니다|됐습니다)?|됐습니다|했습니다|알겠습니다))?[\s,]*[.!~]+\s+/iu
+
+/** 상태별로 카드에 우선할 문맥을 고른다. 상태를 바꾸지 않는 순수 표시 규칙이다.
+ *  고를 것이 없으면 빈 문자열 — 제목·폴더 대체는 화면(index.html titleOf)이 한다. 셸 칸은 화면이 recent_prompt로 따로 보인다.
+ * @param {string} status
+ * @param {{ question?: string | null, last_say?: string | null, transcript_last_answer?: string | null, last_prompt?: string | null }} [parts] */
+export function contextTextFor(status, { question, last_say, transcript_last_answer, last_prompt } = {}) {
+  const answer = summarizeAnswer(last_say) || summarizeAnswer(transcript_last_answer)
+  const prompt = String(last_prompt ?? '').trim()
+  if (status === 'blocked') return String(question ?? '').trim() || answer || prompt
+  if (status === 'working') return prompt
+  return answer || prompt
 }
 
 // 화면 폭 때문에 줄바꿈된 문장을 위로 올라가며 한 문장으로 잇는다.
@@ -312,9 +363,33 @@ export function lastPromptIn(text) {
   return last
 }
 
+// Claude transcript의 마지막 assistant 답변. 화면 tail이 잘렸을 때만 쓰는 표시용 fallback이다.
+// user/meta/tool 결과·API 오류 안내는 답변으로 세지 않고, 원문을 요약 함수에 넘길 수 있게 보존한다.
+export function lastAssistantIn(text) {
+  let last = null
+  for (const line of String(text ?? '').split('\n')) {
+    if (!line.startsWith('{') || !line.includes('"assistant"')) continue
+    let o
+    try { o = JSON.parse(line) } catch { continue }
+    if (o.type !== 'assistant' || o.isApiErrorMessage === true) continue
+    const c = o.message?.content
+    const t = (typeof c === 'string' ? c : Array.isArray(c) ? c.filter((x) => x?.type === 'text').map((x) => x.text).join(' ') : '').trim()
+    if (!t || t.startsWith('<') || /^This session is being continued/.test(t)) continue
+    last = { at: o.timestamp || null, text: t.slice(0, 20000) }
+  }
+  return last
+}
+
 const promptOfFile = (file) => byFile('prompt', file, () => {
   for (const bytes of [262144, 4194304]) {
     const hit = lastPromptIn(tailText(file, bytes))
+    if (hit) return hit
+  }
+  return null
+})
+const assistantOfFile = (file) => byFile('assistant', file, () => {
+  for (const bytes of [262144, 4194304]) {
+    const hit = lastAssistantIn(tailText(file, bytes))
     if (hit) return hit
   }
   return null
@@ -323,6 +398,12 @@ export function lastPrompt(sessionId, now = Date.now()) {
   return memo(`prompt:${sessionId}`, 15000, () => {
     const file = findSessionFile(sessionId)
     return file ? promptOfFile(file) : null
+  }, now)
+}
+export function lastAssistant(sessionId, now = Date.now()) {
+  return memo(`assistant:${sessionId}`, 15000, () => {
+    const file = findSessionFile(sessionId)
+    return file ? assistantOfFile(file) : null
   }, now)
 }
 
@@ -369,23 +450,75 @@ const KNOWN_AGENTS = ['claude', 'codex', 'gemini', 'opencode', 'cursor-agent', '
 // 실행 명령의 첫 단어가 알려진 에이전트면 그 이름, 래퍼(cco 등)처럼 모르는 명령이면 null.
 export const cmdAgent = (cmd) => { const b = String(cmd || '').trim().split(/\s+/)[0].split('/').pop(); return KNOWN_AGENTS.includes(b) ? b : null }
 
-function headText(path, bytes) {
-  const fd = openSync(path, 'r')
-  try { const buf = Buffer.alloc(Math.min(bytes, fstatSync(fd).size)); readSync(fd, buf, 0, buf.length, 0); return buf.toString('utf8') } finally { closeSync(fd) }
-}
 // 대화 줄(user·assistant)이 하나라도 있는 기록인가(#20). 요약·스냅숏만 있는 파일은 --resume으로 열어도 빈 대화다.
+// 앞뒤 몇 KB 가 아니라 줄 단위로 끝까지 훑는다(첫 대화 줄에서 멈춘다 — sessions.mjs claudeHasConversation).
 export function hasConversationLine(file) {
-  const isConv = (text) => text.split('\n').some((l) => { if (!l.startsWith('{')) return false; try { const t = JSON.parse(l).type; return t === 'user' || t === 'assistant' } catch { return false } })
-  try { return byFile('conv', file, () => isConv(headText(file, 65536)) || isConv(tailText(file, 65536))) } catch { return false }
+  try { return byFile('conv', file, () => claudeHasConversation(file)) } catch { return false }
 }
 function describe(file, sid, from) {
   const prompt = promptOfFile(file)
   return { sid, from, at: new Date(statSync(file).mtimeMs).toISOString(), prompt: prompt?.text ?? null }
 }
 
-// s: 세션 행(provider, provider_session, cwd). exclude: 다른 세션에서 지금 살아 있는 대화 id(#9). cmd: 실행 명령.
+// ── 이어 여는 명령 ──
+// 셸 작은따옴표: 안의 ' 는 '\'' 로 닫았다 다시 연다. 그 밖의 글자(공백·한글·$)는 그대로 글자다.
+export const shQuote = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`
+// provider 의 대화 sid 를 이어 여는 한 줄. sid 는 그 provider 의 ID_RE 를 통과해야 한다(아니면 null).
+//   claude: `${agent_cmd} --resume <sid>` — cwd 가 없으면 예전 문자열과 바이트 단위로 같다(운영 agent_cmd=cct).
+//   그 밖(omo·grok·…): resume_cmd:<provider> 틀(omo 기본 `omo --session {id}`, grok `grok --resume {id}`)의 {id} 자리에 sid. 반드시 대화 폴더에서 연다 —
+//           omo 는 다른 폴더에서 열면 "Move this session here" 를 묻고(--session-id 는 빈 세션을 조용히 만든다), grok 은 처음 보는 폴더면 신뢰 화면이 뜬다.
+//           그래서 cwd 가 없으면 null.
+// cwd 가 있으면 앞에 `cd -- '<cwd>' && ` 를 붙인다.
+export function resumeCommand(cfgOrDb, provider, sid, cwd = null) {
+  const cfg = typeof cfgOrDb?.prepare === 'function' ? getSettings(cfgOrDb) : (cfgOrDb || getSettings(null))
+  const re = ID_RE[provider]
+  if (!re || typeof sid !== 'string' || !re.test(sid)) return null
+  let cmd
+  if (provider === 'claude') cmd = `${cfg.agent_cmd} --resume ${sid}`
+  else {
+    const tpl = cfg[`resume_cmd:${provider}`]
+    if (!cwd || typeof tpl !== 'string' || tpl.split('{id}').length !== 2) return null
+    cmd = tpl.replace('{id}', sid) + (EXTRA_ARGS[provider] ? EXTRA_ARGS[provider](cwd) : '')
+  }
+  if (/[\r\n\0]/.test(cmd) || (cwd && /[\r\n\0]/.test(cwd))) return null
+  return cwd ? `cd -- ${shQuote(cwd)} && ${cmd}` : cmd
+}
+// 틀 뒤에 붙이는 provider 별 인자(대화 폴더에 따라 달라지는 것): provider → (cwd) → ' …'
+// agy: 폴더 신뢰 화면을 건너뛰도록 그 대화 폴더(와 macOS /private 짝)를 이번 실행에서만 신뢰한다. JSON 을 셸 작은따옴표로 감싼다.
+export const agyTrustPaths = (cwd) => [cwd, cwd.startsWith('/private/') ? cwd.slice('/private'.length) : `/private${cwd}`]
+const EXTRA_ARGS = { agy: (cwd) => ` --settings ${shQuote(JSON.stringify({ trustedWorkspaces: agyTrustPaths(cwd) }))}` }
+// 대화 없이 그 provider 만 새로 띄우는 한 줄(재부팅 복구의 '새로 시작'): 대화 폴더로 cd 한 뒤. claude 는 agent_cmd.
+const FRESH_CMD = { omo: 'omo', grok: 'grok', agy: 'agy --dangerously-skip-permissions', codex: 'codex --no-daemon' }
+export function freshCommand(cfg, provider, cwd) {
+  if (!provider || provider === 'claude') return cfg.agent_cmd
+  const bin = FRESH_CMD[provider]
+  if (!bin || !cwd || /[\r\n\0]/.test(cwd)) return null
+  return `cd -- ${shQuote(cwd)} && ${bin}${EXTRA_ARGS[provider] ? EXTRA_ARGS[provider](cwd) : ''}`
+}
+// provider 의 자동 재개가 켜져 있는가(claude 는 늘 켜짐, 그 밖은 resume_auto:<provider>=on).
+export const autoResumeOn = (cfg, provider) => provider === 'claude' || cfg?.[`resume_auto:${provider}`] === 'on'
+// 해석기가 있는 claude 밖의 provider(omo·grok·…): 그 칸이 기억하는 대화만 이어 연다(폴더 추정 없음).
+export const agentProvider = (p) => Boolean(p) && p !== 'claude' && Boolean(RESOLVERS[p])
+// 대화 폴더: 해석기가 대화 기록에서 읽은 값. 해석기가 칸 폴더로 대신해도 된다고 하면(paneCwd) 칸의 폴더.
+export const convCwdOf = (provider, sid, paneCwd = null) => RESOLVERS[provider]?.convCwd(sid) || (RESOLVERS[provider]?.paneCwd && paneCwd ? paneCwd : null)
+
+// claude 밖 provider 칸의 이어서 열기 대상: 그 세션이 기억하는 대화(그 대화 기록이 있고 대화 줄이 있을 때)만. 폴더 추정은 하지 않는다.
+// gated = resume_auto:<provider> 가 꺼져 있다 — 데스크 켜기·재부팅 복구의 확정 같은 자동 경로는 이 대상을 쓰지 않고, 사람이 눌러 확인할 때만 연다.
+function agentTarget(s, exclude, cfg) {
+  const p = s.provider, r = RESOLVERS[p]
+  const own = s.provider_session
+  if (!ID_RE[p]?.test(own || '') || exclude.has(own)) return null
+  const info = r.convInfo(own)
+  const cwd = convCwdOf(p, own, s.cwd)
+  if (!info?.hasConversation || !cwd) return null
+  const lp = r.lastPrompt ? r.lastPrompt(own) : null
+  return { sid: own, from: 'pane', provider: p, conv_cwd: cwd, at: new Date(info.mtime).toISOString(), prompt: lp?.text ?? null, gated: !autoResumeOn(cfg, p) }
+}
+
+// s: 세션 행(provider, provider_session, cwd). exclude: 다른 세션에서 지금 살아 있는 대화 id(#9). cmd: 실행 명령. cfg: 설정(omo 게이트).
 // 돌려주는 값 {sid, from:'pane'|'folder', at, prompt} 또는 null(새 대화로 시작).
-export function resumeTarget(s, { exclude = new Set(), cmd = 'claude' } = {}) {
+export function resumeTarget(s, { exclude = new Set(), cmd = 'claude', cfg = null } = {}) {
+  if (agentProvider(s.provider)) return memo(`resume:${s.provider}:${s.provider_session || ''}:${s.cwd || ''}:${[...exclude].sort().join(',')}:${cfg?.[`resume_auto:${s.provider}`] || ''}`, 15000, () => agentTarget(s, exclude, cfg))
   // 재개 후보는 Claude 기록뿐이다. 실행 명령이나 세션의 공급자가 다른 에이전트면 그 id로 열지 않는다(#18).
   const agent = cmdAgent(cmd)
   if (agent && agent !== 'claude') return null

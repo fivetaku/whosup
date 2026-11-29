@@ -19,6 +19,7 @@ import { commandFor, connectTarget, isWindows } from '../platform.mjs'
 import { autoCores, autoValues, lastAutoCore, validCoreName } from '../settings.mjs'
 import * as herdr from './herdr.mjs'
 import * as ovis from './ovis.mjs'
+import * as agentSessions from './sessions.mjs'
 // A cycle on purpose (context.mjs reads screens through this module): only used inside functions, never while loading.
 import { isTrustScreen } from '../board/context.mjs'
 
@@ -245,7 +246,11 @@ const SHELLS = new Set(['zsh', 'bash', 'sh', 'fish', 'nu', 'dash', 'ksh', 'tcsh'
 const progName = (t) => basename(String(t.foreground?.name || t.foreground?.argv?.[0] || t.argv?.[0] || '')).replace(/^-/, '').replace(/\.exe$/i, '').toLowerCase()
 export const isShell = (t) => !t.status?.state && SHELLS.has(progName(t))
 // The board's resume logic knows Claude Code as 'claude'.
-const PROVIDER = { 'claude-code': 'claude' }
+// `hc` 실행 파일: HC_BIN, 아니면 설치 자리. launchd 로 뜬 보드의 PATH(/usr/bin:/bin:…)에는 ~/.local/bin 이 없다(2026-11-27 실측).
+const HC_CANDIDATES = () => (isWindows() ? [] : [join(homedir(), '.local', 'bin', 'hc'), '/opt/homebrew/bin/hc', '/usr/local/bin/hc'])
+const hcBin = () => process.env.HC_BIN || HC_CANDIDATES().find((p) => existsSync(p)) || 'hc'
+// 코어가 알리는 프로그램 이름 → 보드의 provider 이름(Antigravity CLI 는 코어가 'antigravity' 로 알린다 — hc ls 실측, 실행 파일은 agy).
+const PROVIDER = { 'claude-code': 'claude', antigravity: 'agy' }
 const DONE_FADES_TO_IDLE = new Set(['codex'])   // agents whose `done` turns into `idle` by itself (see toSession)
 // `where` is "<space name> / <tab name>" (written by the app). The space name is everything before the last " / ".
 const spaceName = (where) => { const i = String(where || '').lastIndexOf(' / '); return i > 0 ? where.slice(0, i) : null }
@@ -277,33 +282,11 @@ export function deskLabelOf(row) {
 }
 
 // ── which conversation runs in a terminal ───────────────────────────
-// Claude Code keeps one small file per running process: <config>/sessions/<pid>.json with its current conversation id.
+// Each agent keeps a small record per running process (Claude Code: <config>/sessions/<pid>.json, omo: session-holders/<id>/<pid>.json).
 // A terminal's agent is the terminal's program or one of its children (wrappers start it as a child), so the id is found
-// by pid. Nothing is guessed from the folder: with several agents in one folder that picked the wrong conversation.
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const claudeSessionsDir = () => join(dirname(process.env.CLAUDE_PROJECTS_DIR || join(homedir(), '.claude', 'projects')), 'sessions')
-function sidOfPid(pid) {
-  try { const o = JSON.parse(readFileSync(join(claudeSessionsDir(), `${pid}.json`), 'utf8')); return UUID.test(o.sessionId || '') ? o.sessionId : null } catch { return null }
-}
-// Only real options count: `--resume <id>`, `-r <id>`, `--session-id <id>` (or `=<id>`) as arguments of their own.
-// A shell line (zsh -ic "claude --resume <id>") is read too, but only the part before any quote — a quoted prompt that
-// happens to mention "--resume <id>" is text, not an option.
-const SID_FLAGS = ['--resume', '-r', '--session-id']
-function sidFromWords(words) {
-  for (let i = 0; i < words.length; i++) {
-    if (SID_FLAGS.includes(words[i]) && UUID.test(words[i + 1] || '')) return words[i + 1]
-    const m = /^(?:--resume|--session-id)=(.+)$/.exec(words[i])
-    if (m && UUID.test(m[1])) return m[1]
-  }
-  return null
-}
-export function sidFromArgv(argv = []) {
-  const direct = sidFromWords(argv)
-  if (direct) return direct
-  const c = argv.findIndex((a, i) => i > 0 && /^-[a-z]*c$/.test(a))
-  if (c < 0 || typeof argv[c + 1] !== 'string' || !SHELLS.has(basename(String(argv[0])).replace(/^-/, ''))) return null
-  return sidFromWords(argv[c + 1].split(/['"\\`$]/)[0].trim().split(/\s+/))
-}
+// by pid — the resolvers in sessions.mjs check the record against the process start time. Nothing is guessed from the folder:
+// with several agents in one folder that picked the wrong conversation.
+export const sidFromArgv = agentSessions.sidFromArgv
 let psCache = { at: 0, kids: null }   // kids: a promise, so terminals looked up at the same moment share one ps run
 function childMap() {
   // Windows: no ps. Not looked up there (REPORT 15): the id is read from the argv below instead.
@@ -317,20 +300,29 @@ function childMap() {
   psCache = { at: Date.now(), kids }
   return kids
 }
-// Looked up from the terminal's current processes every time: a pid remembered from before would keep answering with
-// the old conversation after another program took the terminal. Only for Claude Code — the registry is Claude's.
-async function sidOf(t) {
-  if (!t.status?.state || PROVIDER[t.status.app] !== 'claude') return null
+// 터미널의 프로그램·셸 pid 와 그 자손 6단(가까운 순). 래퍼(teamclaude 의 node 등)가 앞에 있으면 그 자식의 에이전트가 이 목록에서 잡힌다.
+async function pidChain(t) {
   const roots = [t.foreground?.pid, t.pid].filter((p) => Number.isInteger(p))
-  for (const pid of roots) { const sid = sidOfPid(pid); if (sid) return sid }
+  const out = [...roots]
   const kids = await childMap()
   const seen = new Set(roots)
   for (let layer = roots, depth = 0; layer.length && depth < 6; depth++) {
     const next = []
-    for (const p of layer) for (const c of kids.get(p) || []) { if (seen.has(c)) continue; seen.add(c); next.push(c); const sid = sidOfPid(c); if (sid) return sid }
+    for (const p of layer) for (const c of kids.get(p) || []) { if (seen.has(c)) continue; seen.add(c); next.push(c); out.push(c) }
     layer = next
   }
-  return sidFromArgv(t.foreground?.argv) || sidFromArgv(t.argv)
+  return out
+}
+// provider 이름: 코어가 알린 프로그램 이름(Claude Code 는 'claude').
+const providerOf = (t) => (t.status?.state ? (PROVIDER[t.status.app] || t.status.app || null) : null)
+// Looked up from the terminal's current processes every time: a pid remembered from before would keep answering with
+// the old conversation after another program took the terminal. Only for agents that have a resolver (claude, omo).
+// 돌려주는 것: { sid, direct, version } — direct = 해석기가 이번에 살아 있는 프로세스의 기록으로 확인했다(collector.mjs 가 sidSeenAt 을 적는다).
+// coreName·t.address 는 그 칸의 HC_SESSION·HC_TERMINAL_ID 와 같다(codex 의 SessionStart 훅 기록을 이 둘로 찾는다).
+async function sidOf(t, coreName = null) {
+  const r = agentSessions.RESOLVERS[providerOf(t)]
+  if (!r) return { sid: null, direct: false }
+  try { return (await r.resolve({ pids: await pidChain(t), cwd: t.foreground?.cwd || t.cwd || '', argv: t.argv, fgArgv: t.foreground?.argv, session: coreName, terminal: t.address })) || { sid: null, direct: false } } catch { return { sid: null, direct: false } }
 }
 
 // ── desks the person switched off ───────────────────────────────────
@@ -379,11 +371,12 @@ export const _setWindowOps = (ops) => Object.assign(windows, ops)
 let latestClick = 0
 // 설정 core_target: 'terminal'이면 앱을 거치지 않고 늘 터미널 창에서 연다(서버가 시작할 때와 설정을 저장할 때 넣어 준다).
 let openIn = 'app'
-export const setOpenIn = (v) => { openIn = v === 'terminal' ? 'terminal' : 'app' }
+let chosenApp = ''
+export const setOpenIn = (v, app = '') => { openIn = v === 'terminal' ? 'terminal' : 'app'; chosenApp = app }
 // 앱 창만 올렸거나 아무 창도 올리지 못한 결과: 그 세션 자체를 보여 준 것이 아니다.
 // app_failed = 앱은 떠 있는데 창 올리기가 오류로 실패했다(꺼져 있는 것과 다르다 — 켜라고 안내하면 틀린 안내가 된다).
 // off = 창 올리기를 꺼 뒀거나 이 기계가 지원하지 않아 터미널 창도 앱 창도 열지 않았다(herdr.openWindowRunning·raiseApp).
-const NOT_SHOWN = new Set(['app_only', 'app_closed', 'app_failed', 'unsupported', 'off'])
+const NOT_SHOWN = new Set(['app_only', 'app_closed', 'app_failed', 'unsupported', 'off', 'not_installed', 'failed', 'pending'])
 // 수집이 코어에 목록을 물을 때 기다리는 시간(ms). full = 평소, short = 방금 답하지 않은 코어에 물을 때, shortFor = 답하지 않은 때부터
 // 짧게만 기다리는 동안. 답하지 않는 코어 하나(다른 앱의 코어일 수 있다) 때문에 수집마다 full 만큼 늦어지지 않게 한다 — makeCore 의 listForCollect.
 const LIST_WAIT = { full: 5000, short: 1000, shortFor: 30000 }
@@ -442,9 +435,11 @@ function makeCore(coreName, socket) {
   // 데스크 끄고 켜기는 열지 않았다(full). 프로필이 없거나 focus 를 적지 않은 기본 코어 밖의 코어는 예전처럼 보기 전용이다.
   // 서버가 어디 있는지는 기억하지 않는다: 일을 시킬 때마다 다시 찾는다(앱을 다시 켜면 포트가 바뀐다).
   const viaServer = () => !canFocus() && c.profile?.focus === false
+  // An app only knows its own core's pane addresses. Use the explicit socket for any mismatch.
+  const inTerminal = () => openIn === 'terminal' || (chosenApp && !(chosenApp === 'herdr' ? canFocus() : viaServer()))
   // 깔려 있는 그 앱이 ovis:// 링크를 아는가(ovis.linkSupported — 앱 묶음·등록을 읽고 그 파일이 바뀔 때까지 기억한다).
   const linkOk = () => { try { return viaServer() && ovis.linkSupported(c.profile?.app || null) } catch { return false } }
-  const findServer = () => ovis.findServer(coreName, { app: c.profile?.app || null })
+  const findServer = () => ovis.findServer(coreName, { app: c.profile?.app || null, detectedPorts: autoValues().values.ovis })
   // 화면이 단추를 정할 때 쓰는 값(묻지 않고 답한다). 프로필의 값 셋(focus·url·app)에서 부를 때마다 계산한다 — auto.json 의 코어
   // 프로필에 적힌 "되는 기능"(features — 자동 감지가 감지한 때의 값을 같은 함수 ovis.profileFeatures 로 적어 둔 것)은 읽어 쓰지 않는다:
   // 그 앱이 꺼져 붙잡아 둔 코어(heldProfile)처럼 감지 뒤에 달라지는 경우가 있다. 자기 서버로 보여 주는 앱의 코어는 프로필의 웹 주소로 가린다: 자동
@@ -454,7 +449,7 @@ function makeCore(coreName, socket) {
   const features = () => {
     if (canFocus()) return APP_COMMAND
     const app = c.profile?.app || null
-    if (viaServer()) return ovis.profileFeatures(c.profile, { link: Boolean(c.profile?.url) && linkOk() })
+    if (viaServer()) return ovis.profileFeatures(c.profile, { link: Boolean(c.profile?.url) && linkOk() && !autoCores().some((p) => p.focus === false && p.name !== coreName) })
     return { ...ovis.allFeatures('none', 'not_supported'), focus: { means: app ? 'app_window' : 'terminal_window' } }
   }
   // 그 기능(new·focus·close·resume)을 지금 프로필로 보아 할 수 없는 까닭을 오류 모양으로(code·app·문구). 할 수 있으면 null.
@@ -496,7 +491,9 @@ function makeCore(coreName, socket) {
   // screenAsk: what the screen of a terminal without a reported status is waiting for ('trust' = the agent's folder-trust
   // prompt, shown before the agent is up and so before it can report anything). See trustWaiting.
   // names: 공간 id → 폴더 이름(목록을 읽을 때 한 번 만든다 — spaceFolders).
-  function toSession(t, { sid = null, screenAsk = null, names = null } = {}) {
+  function toSession(t, { sid: found = null, screenAsk = null, names = null } = {}) {
+    // found: sidOf 의 답({ sid, direct, version }) 또는 대화 id 글자(예전 모양·시험)
+    const sid = typeof found === 'string' ? found : found?.sid ?? null
     const st = t.status?.state
     let status = st ? (st === 'error' ? 'blocked' : ['working', 'blocked', 'done', 'idle'].includes(st) ? st : 'unknown') : isShell(t) ? 'shell' : 'unknown'
     if (status === 'unknown' && !st && screenAsk === 'trust') status = 'blocked'
@@ -521,6 +518,7 @@ function makeCore(coreName, socket) {
       runtime: name,
       runtime_ref: `${coreName}/${t.address}`,
       provider_session: sid,
+      sidDirect: Boolean(sid && typeof found === 'object' && found?.direct),
       cwd,
       project: basename(cwd.replace(/\/+$/, '')) || '-',
       title,
@@ -548,6 +546,10 @@ function makeCore(coreName, socket) {
         attentionKey: status === 'done' && turn > 0 ? `done:${turn}` : null,
         // The same address can be handed to a new terminal later; this tells the two apart.
         incarnation: t.created_ms != null ? String(t.created_ms) : null,
+        // 에이전트가 기록에 적은 자기 판본(표시용 — 판본이 바뀌었다고 아무것도 끄지 않는다)
+        ...(typeof found === 'object' && found?.version ? { cliVersion: found.version } : {}),
+        // 해석기가 대화 id 를 정하지 못한 까닭(codex: 'daemon' = --no-daemon 없이 떴다 · 'no_record' = SessionStart 훅 기록 없음) — 재부팅 복구의 확인 필요 이유
+        ...(typeof found === 'object' && !sid && found?.why ? { sidWhy: String(found.why).slice(0, 20) } : {}),
       },
     }
   }
@@ -616,7 +618,7 @@ function makeCore(coreName, socket) {
     for (const k of trustSeen.keys()) if (!keys.has(k)) trustSeen.delete(k)
     const names = spaceFolders(terminals)
     const reads = canFocus()
-    const sessions = await Promise.all(terminals.map(async (t) => toSession(t, { sid: await sidOf(t), screenAsk: reads && (await trustWaiting(t)) ? 'trust' : null, names })))
+    const sessions = await Promise.all(terminals.map(async (t) => toSession(t, { sid: await sidOf(t, coreName), screenAsk: reads && (await trustWaiting(t)) ? 'trust' : null, names })))
     c.spaces = new Set(terminals.map((t) => t.labels?.['herdr.space']).filter(Boolean))
     // A desk that was switched off is on again only when a terminal created after the switch-off shows up in it.
     // A list read just before the switch-off still holds the old terminals and must not undo it (seen with the real app:
@@ -686,18 +688,21 @@ function makeCore(coreName, socket) {
     await rpc('terminal.send', { terminal: t.address, text })
   }
   // 터미널 창을 새로 열어 그 터미널에 붙인다(`hc attach`).
+  // Whatever tells `hc` where this core is goes along, so it attaches to the core the session came from (and does not start
+  // another one somewhere else). The herdr-core session name and the socket this click talked to are always spelled out (the
+  // window's own shell may point `hc` at another core); the state folders only when this server was given them. XDG_STATE_HOME
+  // is where this file looks for core.lock on every system (stateDirs), so it goes along everywhere. XDG_RUNTIME_DIR is a POSIX
+  // login-session folder: on Windows it is not this server's to hand on (a stray value inherited from some tool would point `hc`
+  // at a path that means nothing there), and the socket is already spelled out.
+  const attachEnv = () => {
+    const xdg = isWindows() ? ['XDG_STATE_HOME'] : ['XDG_STATE_HOME', 'XDG_RUNTIME_DIR']
+    return { HC_SESSION: coreName, ...(socket ? { HC_SOCKET: socket } : {}),
+      ...Object.fromEntries(xdg.filter((k) => process.env[k]).map((k) => [k, process.env[k]])) }
+  }
   function attach(terminal) {
     const hc = process.env.HC_BIN || 'hc'
-    // The new window starts with the person's own environment, not this server's. Whatever tells `hc` where this core is
-    // goes along, so it attaches to the core the session came from (and does not start another one somewhere else).
-    // The herdr-core session name and the socket this click talked to are always spelled out (the window's own shell may point `hc`
-    // at another core); the state folders only when this server was given them. XDG_STATE_HOME is where this file looks for
-    // core.lock on every system (stateDirs), so it goes along everywhere. XDG_RUNTIME_DIR is a POSIX login-session folder:
-    // on Windows it is not this server's to hand on (a stray value inherited from some tool would point `hc` at a path
-    // that means nothing there), and the socket is already spelled out.
-    const xdg = isWindows() ? ['XDG_STATE_HOME'] : ['XDG_STATE_HOME', 'XDG_RUNTIME_DIR']
-    const env = { HC_SESSION: coreName, ...(socket ? { HC_SOCKET: socket } : {}),
-      ...Object.fromEntries(xdg.filter((k) => process.env[k]).map((k) => [k, process.env[k]])) }
+    // The new window starts with the person's own environment, not this server's.
+    const env = attachEnv()
     // 창 이름(스크립트 파일 이름)은 기본 코어면 예전 그대로, 그 밖의 코어는 코어 이름을 넣어 같은 주소끼리 겹치지 않게 한다.
     const key = c.base ? `core-${terminal}` : `core-${coreName}-${terminal}`
     // Windows has no /usr/bin/env: the variables go to the window as PowerShell $env: lines (herdr.openWindowRunning).
@@ -712,8 +717,9 @@ function makeCore(coreName, socket) {
   // herdr-app 은 주소만 받는데 주소도 공간 id 도 코어끼리 겹칠 수 있어서, 앱이 답한 공간·주소가 맞아 보여도 다른 코어의 pane 일 수
   // 있다(끝내기·만들기의 appChange 와 같은 판단). 그때는 이 코어에 붙는 터미널 창으로 연다(hc attach — 코어가 분명하다).
   async function show(terminal, { raise = true, split = 0 } = {}) {
+    if (inTerminal()) return raise ? attach(terminal) : 'skipped'
     if (!canFocus()) return showWindowOnly(terminal, { raise, split })
-    let r = openIn === 'terminal' || sharedApp() ? { ok: false, code: 'skipped' } : await appDo('pane.focus', { terminal })
+    let r = await appChange('pane.focus', { terminal })
     if (!r.ok && r.code === 'failed') { const kept = await appChange('terminal.keep', { terminal }); if (kept.ok) r = await appDo('pane.focus', { terminal }) }
     if (r.ok) {
       if (raise === false) return 'skipped'
@@ -730,7 +736,7 @@ function makeCore(coreName, socket) {
   async function showWindowOnly(terminal, { raise = true, split = 0 } = {}) {
     if (raise === false) return 'skipped'
     const app = c.profile?.app
-    if (!app || openIn === 'terminal') return attach(terminal)
+    if (!app || inTerminal()) return attach(terminal)
     try {
       const running = await windows.appRunning(app)
       if (running == null) return 'unsupported'
@@ -739,20 +745,15 @@ function makeCore(coreName, socket) {
       return r === 'raised' || r === 'app' ? 'app_only' : r === 'none' ? 'app_closed' : r === 'failed' ? 'app_failed' : 'unsupported'
     } catch { return 'app_failed' }
   }
-  // 그 세션을 앱 링크로 앱 창에 보인다(그 앱이 링크를 알고 서버가 살아 있다 — 이동의 수단이 app_link). 창을 올리지 말라는 클릭이면
-  // 링크도 열지 않는다(raise:false — 그 브라우저가 탭을 열었다). 링크를 쓰지 않는 코어면 null(부른 쪽이 예전 길로 간다).
-  // 'app_link' = 링크를 열었다 · 'link_failed' = 링크를 만들 수 없었거나 여는 명령이 실패했다(부른 쪽이 브라우저 탭으로 연다).
-  async function showByLink(terminal, { raise = true } = {}) {
-    if (raise === false || !viaServer() || features().focus.means !== 'app_link') return null
-    const link = ovis.appLink(terminal)
-    if (!link) return 'link_failed'
-    try { await ovis.openExternal(link); return 'app_link' } catch { return 'link_failed' }
-  }
-  // 링크가 실패했다: 그 세션의 웹 주소(이번에 찾은 포트)를 이 컴퓨터의 브라우저 탭으로 연다('browser'). 포트를 모르거나 그것도
-  // 열지 못하면 예전처럼 앱 창만 올린다(showWindowOnly).
-  async function browserFallback(terminal, port, opts = {}) {
-    if (port) { try { await ovis.openExternal(ovis.paneUrl(port, terminal)); return 'browser' } catch {} }
-    return showWindowOnly(terminal, opts)
+  // The port comes from this operation's health check, never a cached pane URL.
+  async function showServerSession(terminal, server, { raise = true } = {}) {
+    if (!raise) return 'skipped'
+    if (!inTerminal() && server?.state === 'ok') {
+      const link = server.uniqueEndpoint && features().focus.means === 'app_link' && ovis.appLink(terminal)
+      if (link) { try { await ovis.openExternal(link); return 'app_link' } catch {} }
+      try { await ovis.openExternal(ovis.paneUrl(server.port, terminal)); return 'browser' } catch {}
+    }
+    return attach(terminal)
   }
   // 창 결과로 "어느 길로 보였는가"(결과의 opened): 앱 링크 · 브라우저 탭(링크가 실패해 이 서버가 연 탭). 그 밖에는 적지 않는다.
   const openedBy = (window) => (window === 'app_link' ? { opened: 'app_link' } : window === 'browser' ? { opened: 'browser' } : {})
@@ -770,24 +771,19 @@ function makeCore(coreName, socket) {
       // "앱이 꺼져 있다"로 답한다 — 아무 창도 건드리지 않았고, 세션은 그대로 둔다(수집이 확인 불가로 남긴다).
       // 명령을 넣으려던 요청(이어서 열기)이면 넣지 못했다고 분명히 답한다: "앱이 꺼져 있다"는 창 결과로 돌려주면 부른 쪽이 넣은 줄 안다.
       if (!canFocus() && DEAD.has(err?.code) && run) throw cannot('app_required', 'resuming a session', c.profile?.app)
-      if (!canFocus() && DEAD.has(err?.code)) return { session: tag(), pane: terminal, client: 'running', window: 'app_closed', seen: null, app: c.profile?.app || null }
+      if (!run && DEAD.has(err?.code)) return { session: tag(), pane: terminal, client: 'running', window: 'app_closed', seen: null, app: c.profile?.app || (canFocus() ? appName() : null) }
       throw err
     }
     // A newer click arrived while this one was looking the terminal up: it wins, this one moves nothing.
     if (lost()) return skipped
     // 자기 서버로 보여 주는 앱의 코어: 명령은 그 서버로 넣고(typeViaServer), 그냥 이동이면 서버가 살아 있는지만 본다 — 살아 있으면
     // 그 세션의 웹 주소를 결과에 싣는다(url). 주소는 이번에 찾은 포트로 만든다: 앱을 다시 켜 포트가 바뀌었어도 맞는 주소다.
-    // 그냥 이동에서는 서버 찾기(health 를 기다린다)를 창 올리기 앞에 두지 않는다 — 함께 시작하고 창을 올린 뒤에 답을 받는다.
-    // 위의 lost() 확인과 show() 사이에 기다림이 끼면 그 사이 들어온 더 새 클릭보다 이 클릭이 나중에 창을 올린다("마지막 클릭만
-    // 이긴다"가 깨진다). 창이 뜨는 때도 예전 그대로다(서버가 늦게 답해도 창은 클릭하자마자 올라온다).
     let srv = null
     if (run) { if (how === 'server') srv = await typeViaServer(t, run); else await typeInto(t, run) }
-    const looking = !run && viaServer() ? findServer().catch(() => null) : null
-    // 그 앱이 링크를 알면 앱 창에서 그 세션을 고르게 한다(showByLink). 링크가 실패하면 서버를 찾은 뒤 그 세션의 브라우저 탭을 연다.
-    let window = await showByLink(terminal, opts)
-    if (window === null) window = await show(terminal, opts)
-    if (looking) srv = await looking
-    if (window === 'link_failed') window = await browserFallback(terminal, srv?.state === 'ok' ? srv.port : null, opts)
+    else if (viaServer() && !inTerminal()) srv = await findServer()
+    if (lost()) return skipped
+    const clientTab = opts.pendingTab && !inTerminal() && srv?.state === 'ok' && (!srv.uniqueEndpoint || features().focus.means !== 'app_link')
+    const window = clientTab ? 'skipped' : viaServer() ? await showServerSession(terminal, srv, opts) : await show(terminal, opts)
     const url = srv?.state === 'ok' ? ovis.paneUrl(srv.port, terminal) : null
     // Opening a finished session from the board counts as having looked at it (whosup's own label; the app's is left alone).
     // "Finished" is whatever the session showed as finished: toSession decides (an agent can be idle again and still have
@@ -800,13 +796,14 @@ function makeCore(coreName, socket) {
     // 열었을 때만 본 것이다. 화면이 web 을 알려 주지 않으면(예전 화면) 그 코어의 웹 주소를 이 서버가 알 때만 탭을 연 것으로 본다 —
     // 보드 화면은 열 주소가 있을 때만 raise:false 로 보낸다(index.html clickPlanOf).
     const here = !NOT_SHOWN.has(window) && (canFocus() || window !== 'skipped')
-    const onWeb = opts.web === true || (opts.web == null && window === 'skipped' && !canFocus() && Boolean(c.profile?.url))
+    const onWeb = clientTab || opts.web === true || (opts.web == null && window === 'skipped' && !canFocus() && Boolean(c.profile?.url))
     let seen = null
     if (!run && (here || onWeb) && toSession(t).status === 'done') { try { seen = await markSeen(terminal, t.created_ms) } catch { seen = false } }
     // means = 명령을 그 앱의 서버로 넣었으면 'server_api'(이어서 열기). 그냥 이동은 적지 않는다 — 주소(url)가 있으면 그것이 수단이다.
     // 앱 링크로 보인 그냥 이동은 'app_link' 다. opened = 어느 길로 보였는가(앱 링크 · 링크가 실패해 연 브라우저 탭).
     const means = run && how === 'server' ? 'server_api' : window === 'app_link' ? 'app_link' : null
-    return { session: deskLabel(t), pane: terminal, client: 'running', window, seen, app: c.profile?.app || null, ...(url ? { url } : {}), ...(means ? { means } : {}), ...openedBy(window) }
+    const fallback = window === 'opened' && openIn === 'app' ? (inTerminal() ? 'different_core' : 'app_unavailable') : null
+    return { session: deskLabel(t), pane: terminal, client: 'running', window, seen, app: c.profile?.app || null, ...(fallback ? { fallback } : {}), ...(url ? { url } : {}), ...(means ? { means } : {}), ...openedBy(window) }
   }
   // 이어서 열기(그 세션의 터미널에 명령 넣기)를 그 앱의 서버로. 앞에 한가한 셸이 있을 때만 넣는다 — 다른 프로그램이 앞에 있으면 그
   // 프로그램이 글자를 받으므로 서버를 찾기도 전에 거절한다(서버는 무엇이 앞에 있는지 가리지 않고 넣는다). 줄 끝의 \r 이 실행이다.
@@ -938,10 +935,7 @@ function makeCore(coreName, socket) {
       }
       return m
     })
-    // 그 앱이 링크를 알면 방금 만든 세션을 앱 창에서 고르게 한다. 링크가 실패하면 그 세션의 브라우저 탭을 연다. 아니면 예전처럼 앱 창만 올린다.
-    let window = await showByLink(made.pane, { raise })
-    if (window === null) window = await showWindowOnly(made.pane, { raise })
-    else if (window === 'link_failed') window = await browserFallback(made.pane, s.port, { raise })
+    const window = await showServerSession(made.pane, s, { raise })
     return { session: deskKey(made.workspace || (made.fresh ? '' : space)), pane: made.pane, client: 'running', window, app: c.profile?.app || null, url: ovis.paneUrl(s.port, made.pane), means: 'server_api', ...openedBy(window) }
   }
   async function openTerminal({ session: desk, cwd, command, raise = true }) {
@@ -1037,7 +1031,9 @@ function makeCore(coreName, socket) {
     return { session: newDesk, client: 'started', window, opened, done, failed }
   }
 
-  return Object.assign(c, { canFocus, viaServer, features, why, there, rpc, deskKey, tag, toSession, listTerminals, listSnapshot, watchEvents, unwatch, readScreen, show, focus,
+  // 보드 안 세션 창의 터미널 탭이 이 서버에서 띄울 `hc attach` (창을 열지 않는다. popup.mjs 가 PTY 안에서 돌린다).
+  const attachCommand = (terminal) => ({ file: hcBin(), argv: ['attach', terminal], env: attachEnv() })
+  return Object.assign(c, { canFocus, viaServer, features, why, there, rpc, deskKey, tag, toSession, listTerminals, listSnapshot, watchEvents, unwatch, readScreen, show, focus, attachCommand,
     closePane, newSession, stopSession, startSession, resetScreenCache: () => trustSeen.clear() })
 }
 const TRUST_TTL_MS = 4000
@@ -1170,6 +1166,22 @@ export function stopWatching() { for (const c of made.values()) c.unwatch() }
 
 // ── screen text ─────────────────────────────────────────────────────
 export async function readScreen(ref, lines = 60) { const [c, terminal] = coreOfRef(ref); return c.readScreen(terminal, lines) }
+// 보드 안 세션 창(popup.mjs)이 쓰는 길: 그 세션을 가진 코어에만 묻고 쓴다. 지금 그 터미널(매번 새로 읽는다)과 판 세션 모양.
+export async function popupTerminal(ref) {
+  const [c, terminal] = coreOfRef(ref)
+  const t = await c.rpc('terminal.get', { terminal })
+  const found = await sidOf(t, c.name)
+  return { core: c.name, address: terminal, t, sid: found.sid, session: c.toSession(t, { sid: found }) }
+}
+// 세션 창 터미널 탭: 그 세션을 가진 코어에 붙는 `hc attach` 명령 { file, argv, env }.
+export function attachCommand(ref) { const [c, terminal] = coreOfRef(ref); return c.attachCommand(terminal) }
+// 세션 창이 부를 수 있는 코어 요청은 화면 읽기·붙여넣고 Enter·키 누르기뿐이다.
+const POPUP_METHODS = new Set(['terminal.read', 'terminal.send', 'terminal.keys'])
+export async function popupCall(ref, method, params = {}, opts) {
+  if (!POPUP_METHODS.has(method)) throw Object.assign(new Error(`not a popup request: ${method}`), { code: 'bad_request' })
+  const [c, terminal] = coreOfRef(ref)
+  return c.rpc(method, { ...params, terminal }, opts)
+}
 
 // ── jump · close ────────────────────────────────────────────────────
 export const __showForTest = (terminal, opts) => baseCore().show(terminal, opts)   // tests: the window step alone

@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { Script } from 'node:vm'
 import { evaluate } from '../src/autoconf.mjs'
 import { openDb, getMeta } from '../src/db.mjs'
-import { getSettings, settingOrigins } from '../src/settings.mjs'
+import { getSettings, setAutoValues, settingOrigins } from '../src/settings.mjs'
 import { createBoardServer, FIRST_RUN_KEYS, importSetup, SETUP_CHECK_MS } from '../src/board/server.mjs'
 import { configDirOf, ownDir, stateDirOf } from '../src/paths.mjs'
 import {
@@ -111,7 +111,7 @@ test('문구: 보드와 같은 이름의 열쇠는 index.html I18N 글자 그대
       if (typeof v === 'function') for (const arg of ['win32', 'darwin', 'linux', true, false, 'ovis 7317 ↔ main']) assert.equal(v(arg), I18N[lang][k](arg), `${lang}.${k}(${arg})`)
       else assert.equal(v, I18N[lang][k], `${lang}.${k}`)
     }
-    for (const k of ['clickLabel', 'clickTerminal', 'clickWeb', 'clickBoth', 'appLabel', 'appAuto', 'chCore', 'chCoreApp', 'cmdLabel', 'chShowing', 'chRaiseOnly', 'chAutoNote', 'chNotFound', 'chClickWeb', 'envTerm', 'envApp']) assert.ok(k in TEXT[lang] && k in I18N[lang], `${lang}.${k}는 보드와 같이 쓴다`)
+    for (const k of ['clickLabel', 'clickTerminal', 'clickWeb', 'appLabel', 'appAuto', 'chCore', 'chCoreApp', 'cmdLabel', 'chShowing', 'chRaiseOnly', 'chAutoNote', 'chWinDefault', 'chClickWeb', 'envTerm', 'envApp']) assert.ok(k in TEXT[lang] && k in I18N[lang], `${lang}.${k}는 보드와 같이 쓴다`)
   }
   assert.deepEqual(SETUP_KEYS, FIRST_RUN_KEYS, '묻는 항목 = 보드 첫 실행 안내의 항목')
   // 용어: 한국어 화면 문구는 '첫 실행 안내'라고 쓴다('셋업'을 쓰지 않는다). 세션을 칸·카드·pane이라 부르지 않는다.
@@ -126,7 +126,7 @@ test('문구: 보드와 같은 이름의 열쇠는 index.html I18N 글자 그대
     for (const k of ['byHand', 'updatedRestart', 'regIfYes']) for (const inside of [true, false]) assert.match(TEXT[lang][k](inside), /:$/, `${lang}.${k}`)
     assert.notEqual(TEXT[lang].byHand(true), TEXT[lang].byHand(false), '데스크를 모르면 herdr 안의 터미널이라고 적는다')
     // 질문마다 무엇을 정하는지 한 줄(터미널 전용 열쇠 — 보드 I18N과 겹치지 않는다)
-    for (const k of ['askClick', 'askApp', 'askCore', 'askCmd', 'autoNote', 'raiseNote']) { assert.ok(TEXT[lang][k], `${lang}.${k}`); assert.equal(k in I18N[lang], false, `${k}는 터미널 전용`) }
+    for (const k of ['askClick', 'askApp', 'askCore', 'askCmd', 'raiseNote']) { assert.ok(TEXT[lang][k], `${lang}.${k}`); assert.equal(k in I18N[lang], false, `${k}는 터미널 전용`) }
     // 안내문은 '* 표시한 값'이라고 쓴다 — 선택지 'auto(자동)'와 같은 낱말로 다른 것을 가리키지 않는다
     assert.doesNotMatch(`${TEXT[lang].intro} ${TEXT[lang].giveUp}`, /auto|자동/); assert.match(TEXT[lang].intro, /\*/)
   }
@@ -161,7 +161,7 @@ test('물을 줄: 고를 것이 둘 이상인 줄만 — 물을 것 없음 / ovi
   assert.deepEqual(keysAsked(facts({ agents: { claude: null, codex: '/x' } })), [], 'codex만 있으면 codex가 자동 값 — 고를 것 없음')
   assert.deepEqual(keysAsked(facts(FULL)), ['click_target', 'front_app', 'core_target', 'agent_cmd'])
   assert.deepEqual(keysAsked(facts({ ...FULL, env: { SSH_CONNECTION: '1 2 3 4' } })), ['click_target', 'core_target', 'agent_cmd'], '원격이면 터미널 앱은 묻지 않는다')
-  assert.deepEqual(keysAsked(facts(), { AGENT_CMD: 'cct' }), ['agent_cmd'], '환경변수로 정한 명령과 감지한 에이전트 — 둘 중 고를 수 있다')
+  assert.deepEqual(keysAsked(facts(), { AGENT_CMD: 'cct' }), [], '환경변수에만 있는 명령은 선택지로 만들지 않는다')
   // 미리 골라 두는 값 = 보드와 같은 값(자동 감지·기본값), 번호는 1부터
   const qs = Object.fromEntries(questionsOf(setupRows(viewOf(facts(FULL)), TEXT.en), TEXT.en).map((q) => [q.key, q]))
   assert.equal(qs.click_target.value, 'terminal'); assert.equal(qs.click_target.preset, 1)
@@ -173,9 +173,13 @@ test('물을 줄: 고를 것이 둘 이상인 줄만 — 물을 것 없음 / ovi
     ['Sessions open in', TEXT.en.askClick], ['Terminal app', TEXT.en.askApp], ['Herdr app sessions open in', TEXT.en.askCore], ['Command to run in a new session', TEXT.en.askCmd],
   ])
   // 선택지 덧붙임 두 가지는 터미널에서 뜻을 풀어 쓴다: 'auto'가 무엇인지, '창만 올림'이 무엇인지. 나머지는 보드와 같다
-  assert.deepEqual(qs.front_app.options.map((o) => o.note), ['showing herdr now', '', TEXT.en.raiseNote, TEXT.en.autoNote])
+  assert.deepEqual(qs.front_app.options.map((o) => o.note), ['showing herdr now', '', TEXT.en.raiseNote, TEXT.en.chAutoNote('darwin')])
   assert.deepEqual(questionsOf(setupRows(viewOf(facts(FULL)), TEXT.en)).map((q) => q.ask), ['', '', '', ''], '문구표를 주지 않으면 보드와 같은 줄 그대로')
   assert.deepEqual(questionsOf(setupRows(viewOf(facts(FULL)), TEXT.en))[1].options.map((o) => o.note), ['showing herdr now', '', 'raises open windows only', 'whichever app shows herdr'])
+  const win = questionsOf(setupRows(viewOf(facts({ platform: 'win32', tools: { wt: 'C:/wt.exe' }, env: { SESSIONNAME: 'Console' } })), TEXT.en), TEXT.en).find((q) => q.key === 'front_app')
+  assert.deepEqual(win.options.map((o) => [o.value, o.label]), [['Windows Terminal', 'Windows Terminal'], ['default', TEXT.en.chWinDefault], ['', TEXT.en.appAuto]])
+  assert.equal(win.options.at(-1).note, TEXT.en.chAutoNote('win32'))
+  assert.notEqual(win.options.at(-1).note, qs.front_app.options.at(-1).note)
   const auto = questionsOf(setupRows(viewOf(facts({ terminal: { showing: null, installed: ['Terminal', 'kitty'] } })), TEXT.en))[0]
   assert.equal(auto.options[auto.preset - 1].value, auto.value, '미리 고른 번호가 그 값을 가리킨다')
 })
@@ -214,10 +218,10 @@ test('요약: 감지한 것만 사람 말로 — 없는 것·내부 표현(코�
 
 test('질문 그리기: 제목 — 무엇을 정하는지 · 번호 · 미리 고른 값(*) — 한 줄에 안 들어가면 선택지를 한 줄씩', () => {
   const [click, app, core, cmd] = questionsOf(setupRows(viewOf(facts(FULL)), TEXT.en), TEXT.en)
-  assert.deepEqual(renderQuestion(click, 80), ['  Sessions open in — where a click on a session in the board opens it', '    1) terminal window *   2) web terminal   3) both'])
+  assert.deepEqual(renderQuestion(click, 80), ['  Sessions open in — where a click on a session in the board opens it', '    1) terminal *   2) web'])
   assert.deepEqual(renderQuestion(app, 60), [
     '  Terminal app — the app brought to the front when you click a session', '    1) Ghostty (showing herdr now) *', '    2) Terminal',
-    '    3) iTerm (brings an open window forward, cannot open a new one)', '    4) auto (not fixed: whichever app is showing herdr at that moment)',
+    '    3) iTerm (brings an open window forward, cannot open a new one)', '    4) auto (whichever app shows herdr)',
   ])
   assert.equal(renderQuestion(core, 80)[0], '  Herdr app sessions open in — where a click on a Herdr app session opens it')
   assert.equal(renderQuestion(cmd, 80)[0], '  Command to run in a new session — the agent a new session starts')
@@ -226,7 +230,7 @@ test('질문 그리기: 제목 — 무엇을 정하는지 · 번호 · 미리 �
     '  세션을 여는 곳 — 보드에서 세션을 누르면 그 세션을 어디에서 열지', '  터미널 앱 — 세션을 눌렀을 때 앞으로 올릴 앱',
     '  Herdr 앱 세션을 여는 곳 — Herdr 앱에 있는 세션을 누르면 어디에서 열지', '  세션을 열 때 실행할 명령 — 새 세션에서 띄울 에이전트',
   ])
-  assert.equal(renderQuestion(ko[1], 60).at(-1), '    4) 자동 (정해 두지 않음: 그때그때 herdr가 떠 있는 앱)')
+  assert.equal(renderQuestion(ko[1], 60).at(-1), '    4) 자동 (그때그때 herdr를 띄운 앱)')
   for (const q of [click, app, core, cmd, ...ko]) assert.ok(cols(renderQuestion(q, 80)[0]) <= 80, `제목 줄이 80칸 안: ${renderQuestion(q, 80)[0]}`)
   assert.deepEqual(renderQuestion(questionsOf(setupRows(viewOf(facts(FULL)), TEXT.en))[0], 80)[0], '  Sessions open in', '풀어 쓴 말이 없으면 제목만')
   assert.equal(cols('터미널 앱 A'), 11, '한글은 두 칸')
@@ -241,14 +245,14 @@ test('입력: Enter = 감지 값(저장 안 함), 번호 = 사람이 정한 값,
   }
   const enter = await ask('\n\n\n\n')
   assert.deepEqual(enter.choices, {}); assert.equal(enter.ended, null); assert.equal(enter.answered, 4)
-  const picked = await ask('3\n\n2\r\n 2 \n')
-  assert.deepEqual(picked.choices, { click_target: 'both', core_target: 'terminal', agent_cmd: 'codex' }, '번호로 고른 항목만(Enter로 넘긴 터미널 앱은 없다)')
+  const picked = await ask('2\n\n2\r\n 2 \n')
+  assert.deepEqual(picked.choices, { click_target: 'web', core_target: 'terminal', agent_cmd: 'codex' }, '번호로 고른 항목만(Enter로 넘긴 터미널 앱은 없다)')
   const same = await ask('1\n1\n1\n1\n')
   assert.deepEqual(same.choices, { click_target: 'terminal', front_app: 'Ghostty', core_target: 'app', agent_cmd: 'claude' }, '미리 고른 값과 같은 번호를 쳐도 사람이 정한 값')
   assert.deepEqual((await ask('\n4\n\n\n')).choices, { front_app: '' }, "'자동'을 번호로 고르면 '' (저장한 값을 지운다)")
   const bad = await ask('9\nboth\n0\n2\n\n\n')
   assert.deepEqual(bad.choices, { front_app: 'Terminal' }, '3번 틀린 항목은 감지 값으로, 다음 줄은 다음 질문의 답')
-  assert.equal(bad.text.match(/Please type a number from 1 to 3\./g).length, 2); assert.match(bad.text, /Keeping the value marked \*\./)
+  assert.equal(bad.text.match(/Please type a number from 1 to 2\./g).length, 2); assert.match(bad.text, /Keeping the value marked \*\./)
   const inj = await ask('$(touch /tmp/x)\n; rm -rf ~\n`id`\n\n\n\n')
   assert.deepEqual(inj.choices, {}, '번호가 아닌 입력은 어디에도 쓰이지 않는다')
   assert.deepEqual((await ask('2\n', { maxTries: 1 })).choices.click_target, 'web')
@@ -266,12 +270,12 @@ test('입력: 시간 초과·스트림 닫힘·읽기 오류면 남은 질문을
   assert.match(t.text(), /입력이 없어 남은 항목은 자동 감지 값을 그대로 씁니다/)
   assert.doesNotMatch(t.text(), /Herdr 앱 세션을 여는 곳/, '남은 질문은 묻지 않는다')
   for (const how of ['end', 'destroy', 'error']) {
-    const c = fakeTerm('3\n')
+    const c = fakeTerm('2\n')
     const rd = lineReader(c.input)
     setTimeout(() => { if (how === 'end') c.input.end(); else if (how === 'destroy') c.input.destroy(); else c.input.emit('error', Object.assign(new Error('EIO'), { code: 'EIO' })) }, 20)
     const x = await askAll(qs, { reader: rd, write: c.write, T: TEXT.ko, timeoutMs: 5000 })
     rd.stop()
-    assert.deepEqual(x.choices, { click_target: 'both' }, how); assert.equal(x.ended, 'closed', how)
+    assert.deepEqual(x.choices, { click_target: 'web' }, how); assert.equal(x.ended, 'closed', how)
   }
   // stop()은 기다리던 읽기를 풀어 준다(프로세스가 남지 않게)
   const s = fakeTerm()
@@ -341,10 +345,10 @@ test('터미널 없음: 묻지도 찍지도 쓰지도 않고 자동 시작만 �
 
 test('setup.json: 번호로 직접 고른 항목만, { version, at, choices } — 원자적으로 쓰고, herdr가 알려 준 설정 폴더에 쓴다', async () => {
   const now = new Date('2026-11-13T01:02:03.000Z')
-  const a = await setupWith({ typed: '3\n\n2\n\n', now: () => now })
-  assert.deepEqual(JSON.parse(readFileSync(a.file, 'utf8')), { version: 1, at: '2026-11-13T01:02:03.000Z', choices: { click_target: 'both', core_target: 'terminal' }, done: true }, '네 질문에 다 답했다: 마친 표시')
+  const a = await setupWith({ typed: '2\n\n2\n\n', now: () => now })
+  assert.deepEqual(JSON.parse(readFileSync(a.file, 'utf8')), { version: 1, at: '2026-11-13T01:02:03.000Z', choices: { click_target: 'web', core_target: 'terminal' }, done: true }, '네 질문에 다 답했다: 마친 표시')
   assert.deepEqual(readdirSync(a.conf), ['setup.json'], '임시 파일·.env·auto.json을 남기지 않는다')
-  assert.match(a.term.text(), /Saved: Sessions open in = both, Herdr app sessions open in = terminal window/)
+  assert.match(a.term.text(), /Saved: Sessions open in = web, Herdr app sessions open in = terminal/)
   // Enter만 쳐서 다 답한 설치: 값은 고정하지 않고(choices 비움) 마친 표시만 쓴다 — 보드가 같은 질문을 다시 묻지 않는다
   const enter = await setupWith({ typed: '\n\n\n\n', now: () => now })
   assert.deepEqual(JSON.parse(readFileSync(enter.file, 'utf8')), { version: 1, at: '2026-11-13T01:02:03.000Z', choices: {}, done: true }); assert.deepEqual(enter.r.saved, [enter.file])
@@ -771,18 +775,18 @@ test('손 실행(node scripts/setup.mjs): 늘 묻고, 자기 설정 폴더(HERDR
   const conf = tmp('manual')
   const m = await setupWith({ typed: '\n\n\n2\n', install: false, env: { HERDR_PLUGIN_CONFIG_DIR: conf }, sessions: RUNNING, plugins: ID, readEnvFile: (dir) => (dir === conf ? { AGENT_CMD: 'cct', PORT: '4811' } : {}) })
   assert.equal(m.r.state, 'done')
-  assert.deepEqual(readSetup(join(conf, 'setup.json')).choices, { agent_cmd: 'claude' }, '.env의 cct가 미리 골라지고(1번), 2번 claude를 골랐다')
-  assert.match(m.term.text(), /1\) cct \*   2\) claude   3\) codex/)
+  assert.deepEqual(readSetup(join(conf, 'setup.json')).choices, { agent_cmd: 'codex' }, '.env의 cct는 감지 목록에 없고, 2번 codex를 골랐다')
+  assert.match(m.term.text(), /1\) claude \*   2\) codex/)
   assert.match(m.term.text(), /http:\/\/127\.0\.0\.1:4811/, '.env의 PORT')
   assert.deepEqual(readdirSync(conf), ['setup.json'], '.env를 만들거나 고치지 않는다')
   assert.equal(m.spawned.length, 1); assert.equal(JSON.parse(/^const P = (.*)$/m.exec(m.spawned[0])[1]).pid, 0, '기다릴 설치 명령이 없다')
   // 이미 셋업한 폴더여도 손 실행은 다시 묻는다
-  const again = await setupWith({ typed: '3\n\n\n\n', install: false, env: { HERDR_PLUGIN_CONFIG_DIR: conf }, plugins: ID })
-  assert.deepEqual(readSetup(join(conf, 'setup.json')).choices, { agent_cmd: 'claude', click_target: 'both' }, '보드가 아직 안 떴으면(whosup.db 없음) 앞서 고른 값은 이어 쓴다')
+  const again = await setupWith({ typed: '2\n\n\n\n', install: false, env: { HERDR_PLUGIN_CONFIG_DIR: conf }, plugins: ID })
+  assert.deepEqual(readSetup(join(conf, 'setup.json')).choices, { agent_cmd: 'codex', click_target: 'web' }, '보드가 아직 안 떴으면(whosup.db 없음) 앞서 고른 값은 이어 쓴다')
   assert.deepEqual(again.spawned, [])
   // herdr에 등록되지 않은 손 실행(폴더에서 npm start로 쓰는 사람): herdr가 꺼져 있든 없든 '직접 띄우세요'만 — herdr가 띄워 준다고 하지 않는다
   for (const over of [{ sessions: [] }, { sessions: RUNNING }, { herdrBin: null }]) {
-    const u = await setupWith({ typed: '3\n\n\n\n', install: false, ...over })
+    const u = await setupWith({ typed: '2\n\n\n\n', install: false, ...over })
     assert.equal(u.r.autostart.state, 'not_registered'); assert.deepEqual(u.spawned, [])
     assert.match(u.term.text(), /whosup is not registered with herdr as a plugin, so herdr does not start the board\.\n {2}To start it yourself, type this in the whosup folder:\n {6}npm start\nTo change any of this, use settings in the board\.\n\n$/)
     assert.doesNotMatch(u.term.text(), /starts whenever herdr starts|Type this in this terminal|To start it by hand|`/)
@@ -798,12 +802,12 @@ test('손 실행(node scripts/setup.mjs): 늘 묻고, 자기 설정 폴더(HERDR
   const herdrConf = posix.join(both, '.config', 'herdr', 'plugins', 'config', ID)
   const { run } = fakeRun({ sessions: RUNNING, plugins: ID })
   const readFrom = []
-  const bTerm = fakeTerm('3\n\n\n\n')
+  const bTerm = fakeTerm('2\n\n\n\n')
   const b = await runSetup({ install: false, env: isoEnv(both), platform: 'darwin', root: ROOT, terminal: bTerm, detectFn: async () => facts(FULL), run, herdrBin: 'herdr', spawnFn: () => 1, readEnvFile: (dir) => { readFrom.push(dir); return dir === herdrConf ? { AGENT_CMD: 'cct', PORT: '4811' } : { AGENT_CMD: 'wrong', PORT: '4999' } } })
   assert.deepEqual(b.saved, [join(herdrConf, 'setup.json'), join(both, '.config', 'whosup', 'setup.json')], 'herdr의 설정 폴더가 첫째')
-  assert.deepEqual(readFrom, [herdrConf]); assert.match(bTerm.text(), /1\) cct \*   2\) claude   3\) codex/); assert.match(bTerm.text(), /http:\/\/127\.0\.0\.1:4811/); assert.doesNotMatch(bTerm.text(), /wrong|4999/)
+  assert.deepEqual(readFrom, [herdrConf]); assert.match(bTerm.text(), /1\) claude \*   2\) codex/); assert.match(bTerm.text(), /http:\/\/127\.0\.0\.1:4811/); assert.doesNotMatch(bTerm.text(), /wrong|4999/)
   // `herdr plugin list`가 실패했다(시간 초과·오류): 등록 여부는 '모름' — "등록 안 됨"이라고 단정하지 않는다
-  const flaky = await setupWith({ typed: '3\n\n\n\n', install: false, sessions: RUNNING, plugins: ID, fail: ['plugin list'] })
+  const flaky = await setupWith({ typed: '2\n\n\n\n', install: false, sessions: RUNNING, plugins: ID, fail: ['plugin list'] })
   assert.equal(flaky.r.autostart.state, 'reg_unknown'); assert.deepEqual(flaky.spawned, [])
   assert.doesNotMatch(flaky.term.text(), /is not registered/)
   assert.match(flaky.term.text(), new RegExp(`Could not check whether whosup is registered with herdr as a plugin\\.\\n {2}If it is, the board starts whenever herdr starts\\. To start it now, type this in a terminal:\\n {6}herdr plugin action invoke ${ID}\\.start\\n {2}If you run whosup from its own folder, type this in that folder:\\n {6}npm start\\n`))
@@ -827,7 +831,7 @@ test('설정 폴더 규칙은 한곳(src/paths.mjs): 손 실행이 쓰는 곳 = 
   assert.equal(configDirOf({ HOME: '/other' }, '/h'), join('/h', '.config', 'whosup'))
   assert.equal(setupFilePath({ HOME: '/other' }, '/h'), join('/h', '.config', 'whosup', 'setup.json')); assert.equal(setupFilePath({ HERDR_PLUGIN_CONFIG_DIR: '/c' }, '/h'), join('/c', 'setup.json'))
   const home = tmp('home')
-  const r = await runSetup({ install: false, home, env: { ...isoEnv(home), HOME: join(home, 'elsewhere') }, platform: 'darwin', root: ROOT, terminal: fakeTerm('3\n\n\n\n'), detectFn: async () => facts(FULL), run: fakeRun().run, herdrBin: null, spawnFn: () => 1 })
+  const r = await runSetup({ install: false, home, env: { ...isoEnv(home), HOME: join(home, 'elsewhere') }, platform: 'darwin', root: ROOT, terminal: fakeTerm('2\n\n\n\n'), detectFn: async () => facts(FULL), run: fakeRun().run, herdrBin: null, spawnFn: () => 1 })
   assert.deepEqual(r.saved, [setupFilePath({}, home)], '손 실행이 쓴 파일 = 보드가 읽을 파일'); assert.equal(existsSync(join(home, 'elsewhere')), false)
   const launch = readFileSync(join(ROOT, 'scripts', 'launch.mjs'), 'utf8')
   assert.match(launch, /import \{ configDirOf, stateDirOf \} from '\.\.\/src\/paths\.mjs'/); assert.match(launch, /const STATE = stateDirOf\(env\)/); assert.match(launch, /const CONF = configDirOf\(env\)/)
@@ -973,14 +977,14 @@ test('다시 묻기 + 보드가 아직 한 번도 안 떴다(whosup.db 없음): 
     assert.deepEqual(kept.choices, { agent_cmd: 'codex' }, 'Enter로 넘긴 항목은 앞 선택 그대로'); assert.deepEqual(kept.r.choices, {})
     assert.match(kept.term.text(), /Nothing changed: your settings stay as they are\./)
   }
-  const mixed = await chain({ second: { env: { WHOSUP_SETUP: '1' } }, typed2: '3\n\n\n\n' })
-  assert.deepEqual(mixed.choices, { agent_cmd: 'codex', click_target: 'both' }, '이번에 고른 것은 더하고, 넘긴 것은 앞 선택')
-  assert.match(mixed.term.text(), /Saved: Sessions open in = both\n/, '화면에는 이번에 고른 것만')
+  const mixed = await chain({ second: { env: { WHOSUP_SETUP: '1' } }, typed2: '2\n\n\n\n' })
+  assert.deepEqual(mixed.choices, { agent_cmd: 'codex', click_target: 'web' }, '이번에 고른 것은 더하고, 넘긴 것은 앞 선택')
+  assert.match(mixed.term.text(), /Saved: Sessions open in = web\n/, '화면에는 이번에 고른 것만')
   assert.deepEqual((await chain({ second: { env: { WHOSUP_SETUP: '1' } }, typed2: '\n\n\n1\n' })).choices, { agent_cmd: 'claude' }, '이번에 다시 고르면 그 값')
   assert.deepEqual((await chain({ second: { env: { WHOSUP_SETUP: '1', WHOSUP_SETUP_TIMEOUT_S: '0.05' } }, typed2: '\n' })).choices, { agent_cmd: 'codex' }, '시간 초과로 넘어간 항목도 같다')
   // 보드가 한 번이라도 떴으면(whosup.db 있음) 앞 선택은 이미 설정에 들어갔다 → 이번에 고른 것만 쓴다(보드에서 바꾼 값을 옛 선택으로 덮지 않는다)
   assert.deepEqual((await chain({ db: true, second: { env: { WHOSUP_SETUP: '1' } } })).choices, { agent_cmd: 'codex' }, '이번에 고른 것이 없으면 파일을 건드리지 않는다(보드가 이미 가져간 파일이라 다시 읽지 않는다)')
-  assert.deepEqual((await chain({ db: true, second: { env: { WHOSUP_SETUP: '1' } }, typed2: '3\n\n\n\n' })).choices, { click_target: 'both' })
+  assert.deepEqual((await chain({ db: true, second: { env: { WHOSUP_SETUP: '1' } }, typed2: '2\n\n\n\n' })).choices, { click_target: 'web' })
   // 손 실행(herdr 밖에서 쓰는 사람): 상태 폴더는 ~/.config/whosup
   const home = tmp('carry-hand'); const own = join(home, '.config', 'whosup')
   const hand = (typed) => runSetup({ install: false, env: isoEnv(home), platform: 'darwin', root: ROOT, terminal: fakeTerm(typed), detectFn: async () => facts(FULL), run: fakeRun().run, herdrBin: 'herdr', spawnFn: () => 1 })
@@ -1069,26 +1073,28 @@ test('터미널 열기: 터미널의 뒤(background) 프로세스 그룹이면 �
 })
 
 // ── 서버 쪽 가져오기 ──
-test('서버 가져오기: setup.json의 선택을 사람이 정한 값으로 저장하고 첫 실행 안내를 마친 것으로 표시한다 — 같은 파일은 한 번만', () => {
+test('서버 가져오기: setup.json의 선택을 사람이 정한 값으로 저장하고 첫 실행 안내를 마친 것으로 표시한다 — 같은 파일은 한 번만', (t) => {
+  t.after(() => setAutoValues(null))
   const dir = tmp('imp')
   const db = openDb(':memory:')
   assert.deepEqual(importSetup(db, join(dir, 'setup.json')), { ok: false, code: 'no_setup' }); assert.equal(getMeta(db, 'firstrun.done'), null)
   const { file, body } = writeSetup(dir, { click_target: 'both', agent_cmd: 'codex' }, { now: new Date('2026-11-13T00:00:00Z') })
   const r = importSetup(db, file)
   assert.deepEqual(r, { ok: true, imported: true, at: body.at, applied: ['click_target', 'agent_cmd'], dropped: [] })
-  assert.equal(getSettings(db).click_target, 'both'); assert.equal(getSettings(db).agent_cmd, 'codex')
+  assert.equal(getSettings(db).click_target, 'terminal', '옛 both는 terminal로 가져온다'); assert.equal(getSettings(db).agent_cmd, 'codex')
   assert.deepEqual(settingOrigins(db).click_target, { source: 'panel' }); assert.deepEqual(settingOrigins(db).agent_cmd, { source: 'panel' })
   assert.notEqual(settingOrigins(db).front_app.source, 'panel', '고르지 않은 항목은 자동 감지·기본값으로 남는다')
   assert.ok(getMeta(db, 'firstrun.done')); assert.equal(getMeta(db, 'setup.imported_at'), body.at)
   assert.equal(readFileSync(file, 'utf8'), `${JSON.stringify(body, null, 2)}\n`, '파일은 그대로 둔다')
   // 보드 설정에서 바꾼 뒤 서버가 다시 떠도 같은 파일을 또 적용하지 않는다
-  db.prepare("UPDATE meta SET value = 'terminal' WHERE key = 'setting.click_target'").run()
-  assert.deepEqual(importSetup(db, file), { ok: true, imported: false }); assert.equal(getSettings(db).click_target, 'terminal')
+  db.prepare("UPDATE meta SET value = 'codex --resume' WHERE key = 'setting.agent_cmd'").run()
+  assert.deepEqual(importSetup(db, file), { ok: true, imported: false }); assert.equal(getSettings(db).agent_cmd, 'codex --resume')
   // 새로 셋업하면(at이 다르면) 다시 적용한다. ''는 저장한 값을 지운다(자동으로 되돌림)
   db.prepare("INSERT INTO meta (key, value) VALUES ('setting.front_app', 'Ghostty')").run()
+  setAutoValues(evaluate(facts(FULL)))
   const second = writeSetup(dir, { click_target: 'web', front_app: '' }, { now: new Date('2026-11-13T00:05:00Z') })
   assert.equal(importSetup(db, second.file).imported, true)
-  assert.equal(getSettings(db).click_target, 'web'); assert.equal(getMeta(db, 'setting.front_app'), null); assert.equal(getSettings(db).agent_cmd, 'codex', '이번에 고르지 않은 항목은 그대로')
+  assert.equal(getSettings(db).click_target, 'web'); assert.equal(getMeta(db, 'setting.front_app'), null); assert.equal(getSettings(db).agent_cmd, 'codex --resume', '이번에 고르지 않은 항목은 그대로')
   // 고른 것이 없는 파일(손으로 둔 빈 파일): 마친 것으로 적지 않는다 — 보드가 첫 실행 안내를 띄운다. 같은 파일을 다시 읽지 않도록 가져온 표시만 남긴다
   const db2 = openDb(':memory:')
   const empty = writeSetup(tmp('imp2'), {})
@@ -1125,7 +1131,8 @@ test('서버 가져오기: 읽기 전용 보기에서는 적용하지 않는다'
   assert.equal(importSetup(db, file).imported, true, '읽기 전용이 풀리면 적용된다')
 })
 
-test('보드 서버: 시작할 때 setup.json을 가져와 첫 실행 안내를 다시 띄우지 않고, 실행 중에 바뀐 파일도 재시작 없이 가져온다', async () => {
+test('보드 서버: 시작할 때 setup.json을 가져와 첫 실행 안내를 다시 띄우지 않고, 실행 중에 바뀐 파일도 재시작 없이 가져온다', async (t) => {
+  t.after(() => setAutoValues(null))
   const dir = tmp('srv')
   const { file } = writeSetup(dir, { click_target: 'both' }, { now: new Date('2026-11-13T00:00:00Z') })
   const db = openDb(':memory:')
@@ -1136,13 +1143,14 @@ test('보드 서버: 시작할 때 setup.json을 가져와 첫 실행 안내를 
   const realNow = Date.now
   try {
     const v = await (await fetch(`${base}/api/autoconf`)).json()
-    assert.equal(v.first_run.show, false, '터미널에서 이미 물었다'); assert.equal(v.chosen.click_target.value, 'both'); assert.deepEqual(v.chosen.click_target.origin, { source: 'panel' })
+    assert.equal(v.first_run.show, false, '터미널에서 이미 물었다'); assert.equal(v.chosen.click_target.value, 'terminal'); assert.deepEqual(v.chosen.click_target.origin, { source: 'panel' })
     assert.deepEqual(seen, [['click_target']])
     // 보드가 떠 있는 동안 손으로 다시 셋업
+    setAutoValues(evaluate(facts(FULL)))
     writeSetup(dir, { click_target: 'web', core_target: 'terminal' }, { now: new Date('2026-11-13T00:10:00Z') })
     utimesSync(file, new Date(), new Date(realNow() + 10000))
     await fetch(`${base}/api/board`)
-    assert.equal(getSettings(db).click_target, 'both', `방금 본 파일은 ${SETUP_CHECK_MS}ms 안에 다시 보지 않는다`)
+    assert.equal(getSettings(db).click_target, 'terminal', `방금 본 파일은 ${SETUP_CHECK_MS}ms 안에 다시 보지 않는다`)
     Date.now = () => realNow() + SETUP_CHECK_MS + 1000
     const board = await (await fetch(`${base}/api/board`)).json()
     assert.equal(getSettings(db).click_target, 'web'); assert.equal(getSettings(db).core_target, 'terminal')
@@ -1235,8 +1243,8 @@ test('한 줄 설치기가 부른 설치(WHOSUP_FROM_INSTALLER=1): 질문까지�
   assert.equal(on.r.autostart.state, 'starting'); assert.equal(on.spawned.length, 1, '보드를 띄우는 도우미는 그대로')
   assert.doesNotMatch(on.term.text(), closing); assert.equal(prompts(on.term.text()), prompts(plainOn.term.text()))
   // 번호로 고른 값은 그대로 저장하고 "저장했습니다" 줄도 그대로다
-  const picked = await setupWith({ typed: '3\n\n\n\n', env: FROM, sessions: RUNNING })
-  assert.match(picked.term.text(), /Saved: Sessions open in = both/); assert.equal(existsSync(picked.file), true); assert.doesNotMatch(picked.term.text(), closing)
+  const picked = await setupWith({ typed: '2\n\n\n\n', env: FROM, sessions: RUNNING })
+  assert.match(picked.term.text(), /Saved: Sessions open in = web/); assert.equal(existsSync(picked.file), true); assert.doesNotMatch(picked.term.text(), closing)
   // 데스크 목록을 못 읽은 설치 · 도우미를 못 띄운 설치 · 물을 것이 없던 설치 · 한국어도 같다
   for (const over of [{ sessions: RUNNING, fail: ['session list --json', 'session list'] }, { sessions: [{ name: 'main', running: true }], spawnFn: () => { throw new Error('EAGAIN') } }, { f: facts() }]) {
     assert.doesNotMatch((await setupWith({ typed: '\n\n\n\n', env: FROM, ...over })).term.text(), closing, JSON.stringify(Object.keys(over)))

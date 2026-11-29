@@ -1,10 +1,9 @@
 // #8 확인 불가 세션의 마지막 확인 시각, #13 핀 세션은 보관 후보 아님, I-2 보관 세션이 다시 손 들면 복귀·보관 세션은 기한 없이, #14 확인 불가 수명.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { openDb } from '../src/db.mjs'
+import { openDb, setMeta } from '../src/db.mjs'
 import { collectOnce } from '../src/collector.mjs'
 import { computeBoard, setPinned, setStashed } from '../src/board/board.mjs'
-import { setSettings } from '../src/settings.mjs'
 
 const T0 = new Date('2026-11-08T10:00:00Z')
 const at = (min) => new Date(T0.getTime() + min * 60000)
@@ -71,7 +70,7 @@ test('#14: 확인 불가가 unreachable_ttl_h를 넘긴 세션은 손 든 세션
   r.state.panes = []; r.state.unreachable = ['main']
   tick(db, r, 0.05)
   assert.equal(board(db, 60).next?.ref, 'main/w1:p1')
-  assert.equal(setSettings(db, { unreachable_ttl_h: 2 }).ok, true)
+  setMeta(db, 'setting.unreachable_ttl_h', 2) // 구 DB에 정해 둔 간격
   tick(db, r, 179)
   const b = board(db, 180)
   assert.equal(b.next, null)

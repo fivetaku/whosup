@@ -4,6 +4,114 @@ All notable changes to whosup are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version matches
 `herdr-plugin.toml` and `package.json`.
 
+## [Unreleased]
+
+## [0.2.3] - 2026-11-30
+
+### Added
+
+- Experimental: a session window inside the board. It's off by default; the
+  **Open in board** button in the header turns it on for that browser only.
+  A remote board has no such button and always opens the window. It opens
+  both terminal herdr desks and herdr-core sessions (Ovis and Herdr desktop
+  apps) inside the board, with a Chat tab and a Terminal tab; a session with
+  no readable chat goes to the Terminal tab. Trust-folder, permission and
+  plan prompts get no answer buttons: the window blocks text input and offers
+  **Answer in terminal** and, on the board computer, **Open native terminal**.
+- Terminal tab: on a writable connection (local or remote owner) it attaches
+  to the real terminal with xterm.js, for herdr desks and app sessions alike
+  (needs `python3`, refused on Windows), and shows repeated screen reads
+  otherwise. On attach the terminal takes the window's rows and columns; the
+  font size follows the window width, 10 to 14 px, so 80 columns fit. A herdr
+  desk takes one screen at a time: a newer screen ends the older one's stream
+  with "taken", and **Take back** reattaches. App sessions allow several
+  attached screens.
+- A 13-key row under every terminal (desktop included): Esc, Tab, Ctrl, ↑,
+  Shift, keyboard, mic, Alt, Paste, ←, ↓, →, Enter. Ctrl, Alt and Shift latch
+  for the next key. **Paste** reads the clipboard, or opens a paste box where
+  the clipboard can't be read (plain `http://` addresses).
+- Phone input line under the terminal for composed text: Send pastes the line
+  and presses Enter; with Ctrl, Alt or Shift latched, exactly one character is
+  sent as a key chord without Enter. A line sent before attach stays in the
+  input with a note.
+- Three keys for a keypad: Next (`Option/Alt+]`, skips an untouched session
+  for 30 minutes), Mic (hold `Option/Alt+[`, or hold `Space` in an empty input
+  where the microphone is available) and Send (`Enter`).
+- App (herdr-core) sessions: the Chat input submits nonempty text with Enter
+  in one core request. It requires raw agent state `idle`, `working` or
+  `done`; for `idle` and `working` the core types only if the state is
+  unchanged, and it never types into a program that reports itself blocked.
+  Agents that report their own state (such as OMO) don't need Claude's input
+  screen. Attachments work by adding every file path to the end of the message.
+  The model, effort, permission-mode and ultracode chips, chat and stats chips
+  work for Claude Code sessions, app sessions included.
+- Answer buttons appear for an ordinary Claude Code question read from the
+  screen just now, on terminal herdr desks and on app (herdr-core) sessions,
+  including the multi-question form (the tab row above the question). Options
+  that open a free-text field (Type something) are not shown as buttons. If
+  the question or the screen changed before the click, nothing is sent, the
+  window shows the new state, and the old click is not replayed.
+- **Answer in terminal**: while a session waits on a question or a
+  confirmation (permission prompts included), this button switches the window
+  to the Terminal tab. Keys typed there go to the terminal as typed, with no
+  screen check.
+- Accepted session-window input attempts to write an `owner_input` event in
+  the local database: up to 500 JavaScript string units of text, key/control
+  names, or the question identifier and answer. Terminal-tab typing records
+  only a byte count per stream. Guard refusals record kind and reason, not
+  input text. Events have no automatic expiry; a storage failure does not undo
+  sent input. Screen/chat readers may see sent text.
+- Optional local voice input invokes `WHOSUP_STT_BIN` when its path exists,
+  otherwise searches for `mlx_whisper`, then `whisper`. `WHOSUP_STT_MODEL`
+  selects the model. Browser speech recognition is a separate fallback and
+  may process audio remotely. Remote view-only and read-only connections
+  cannot use voice; the remote owner can, on an HTTPS address. Browsers open
+  the microphone only on HTTPS or localhost: on a plain `http://` address the
+  mic says so and, when the owner's Tailscale Serve is configured, names its
+  HTTPS address.
+- `WHOSUP_TAILSCALE=1` also opens the board on this device's Tailscale
+  address. It is off by default, never binds 0.0.0.0 and has no login.
+  Untagged devices of the login that owns this untagged node work like the
+  local board; every other device can only watch (board, settings, and in a
+  session window the mirrored screen, state, chat and command list), and
+  `WHOSUP_READONLY=1` refuses input from everyone. Browser alerts need HTTPS or
+  localhost, so on an `http://` address the bell and Settings say why they
+  are off.
+
+### Changed
+
+- Settings now has four tabs: Connection, New session, Notifications and
+  Advanced. For herdr, choose Terminal or Web (Ovis); the terminal remains
+  the fallback. Existing `both` settings resolve to `terminal`. For
+  herdr-core, choose Terminal or App, with `WHOSUP_CORE_APP` selecting
+  Herdr or Ovis. On Windows, `WHOSUP_WIN_SHELL` selects the shell separately
+  from the terminal window.
+- When creating a session, the command field shows the saved command as a
+  placeholder. An override applies only to that `POST /api/new` request.
+  The remote owner can launch sessions; view-only connections cannot.
+- Read-only mode (`WHOSUP_READONLY=1`) can open a session window to look: the
+  mirrored screen, state, chat and command list. Terminal attach, file
+  suggestions, input, uploads and voice requests stay refused.
+- The first-run guide is modal: no session window opens while it shows, and
+  while windows are open it is postponed with a note (an automatic guide
+  comes back on the next board load).
+- At desktop widths the Settings and New session panels dock beside open
+  session windows instead of covering them.
+- A card's one-line summary shows the waiting question on a blocked card,
+  the last request on a working card, and otherwise the first meaningful
+  sentence of the last answer (code fences, headings, tables and meta lines
+  skipped), falling back to the last request.
+
+### Fixed
+
+- Stopping the board (SIGTERM or SIGINT) ends open terminal streams the same
+  way closing the window does: terminal sizes claimed by windows are restored
+  and no attach process is left behind.
+- POST requests with a malformed JSON body (or a non-object such as `null`)
+  get 400 `bad_json` instead of 500.
+- Voice transcription has one time limit per recording: a warm worker that
+  hangs no longer gives the fallback command a second full limit.
+
 ## [0.2.2] - 2026-11-21
 
 ### Added

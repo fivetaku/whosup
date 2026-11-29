@@ -1,9 +1,30 @@
+import { accessSync, constants, lstatSync, statSync } from 'node:fs'
+import { delimiter, join } from 'node:path'
+
 // 운영체제 판단은 process.platform 하나로 한다(파일에 저장한 감지 결과로 분기하지 않는다).
 // 시험만 _setPlatform으로 다른 값을 넣어 윈도우 분기를 맥·리눅스에서도 돌린다.
 let override = null
 export const platform = () => override || process.platform
 export const isWindows = () => platform() === 'win32'
 export const _setPlatform = (p) => { override = p || null }
+
+// 실행하지 않고 PATH를 본다. Windows Store의 wt.exe 실행 별칭은 stat이 거부돼도 lstat으로 보인다.
+export function which(name, env = process.env, win = isWindows()) {
+  const exts = win ? ['', ...String(env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)] : ['']
+  for (const dir of String(env.PATH || env.Path || '').split(win ? ';' : delimiter).filter(Boolean)) {
+    for (const ext of exts) {
+      const file = join(dir, name + ext)
+      try {
+        if (!statSync(file).isFile()) continue
+        if (!win) accessSync(file, constants.X_OK)
+        return file
+      } catch {
+        if (win) { try { if (!lstatSync(file).isDirectory()) return file } catch {} }
+      }
+    }
+  }
+  return null
+}
 
 // 윈도우의 herdr는 소켓 경로를 이름으로 한 named pipe(\\.\pipe\<경로>)에서 듣는다(Windows 실기기 실측, 3abbb93).
 // 소켓 파일 자리에는 pid:nonce만 들어 있다. 이미 pipe 이름이면 그대로 둔다.

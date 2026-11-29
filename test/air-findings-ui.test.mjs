@@ -21,7 +21,7 @@ const block = (name) => {
   return html.slice(html.indexOf(a), html.indexOf(b))
 }
 const between = (from, to) => { const i = html.indexOf(from), j = html.indexOf(to, i); assert.ok(i > 0 && j > i, `${from} … ${to}`); return html.slice(i, j) }
-const web = new Function(`${block('weburl')}; return { tabOnly, openUrlOf, openUrlTemplateFor, clickPlanOf, shownReply }`)()
+const web = new Function(`${block('weburl')}; return { tabOnly, openUrlOf, openUrlTemplateFor, clickPlanOf, shownReply, storedOf }`)()
 const later = new Function(`${block('weburl')}\n${block('latertab')}; return { deskProbe, laterTabPlan, laterTabUrl, laterTabEnd, tabReply, coreShowOf, withCoreShow }`)()
 const appcore = new Function(`${block('appcore')}; return { newOffLines, newNoDeskLines }`)()
 const origin = new Function(`${block('origin')}; return { envCoreLines, envSummaryParts, envAppParts }`)()
@@ -60,6 +60,22 @@ test('U1 실패 알림 띠: .toast.err 는 끊김 표시 줄(.err)의 top·left 
 })
 
 // ── U2 (a)(b) 세션 누르기 ───────────────────────────────────────────────────────────────────────
+test('독립된 엔진 설정: 직접 열기와 새 세션·이어서 열기는 같은 코어 정책을 따른다', () => {
+  const prefs = { ...DEFAULTS, 'whosup-core-target': 'app', 'whosup-core-app': '', 'whosup-web-available': 'on',
+    [`whosup-open-url:${DESK}`]: 'https://desk.test/{pane}', 'whosup-open-url': TEMPLATE(48021) }
+  const plan = (c, overrides) => { const values = { ...prefs, ...overrides }; return web.clickPlanOf(c, store(values), Object.keys(values)) }
+  assert.deepEqual(plan(appCard(), {}), { url: 'https://desk.test/t4', pendingTab: true, raise: true })
+  assert.deepEqual(later.laterTabPlan(appCard(), store(prefs)), { tab: true, raise: false })
+  for (const change of [{ 'whosup-core-target': 'terminal' }, { 'whosup-core-app': 'herdr' }]) {
+    const overrides = { ...change, 'whosup-open-url-on': 'on', 'whosup-raise': 'off' }
+    assert.equal(plan(appCard(), overrides).url, '')
+    assert.deepEqual(later.laterTabPlan(appCard(), store({ ...prefs, ...overrides })), { tab: false, raise: true })
+  }
+  assert.equal(plan(herdrCard, { 'whosup-open-url-on': 'on', 'whosup-raise': 'on' }).url, '')
+  assert.equal(plan(herdrCard, { 'whosup-open-url-on': 'on', 'whosup-raise': 'off' }).pendingTab, true)
+  assert.equal(plan(herdrCard, { 'whosup-open-url-on': 'on', 'whosup-raise': 'off', 'whosup-web-available': 'off' }).fallback, true)
+})
+
 test('U2 클릭 계획: 탭으로만 보여 줄 수 있는 세션을 탭으로 여는 클릭은 앱 창을 올리지 않는다. 열 탭이 없으면 예전 그대로 앱 창을 올린다. 다른 세션은 그대로다', () => {
   const plan = (card, saved) => web.clickPlanOf(card, store(saved), Object.keys(saved))
   const url = paneUrl(48021, 't4')
@@ -84,6 +100,63 @@ test('U2 클릭 계획: 탭으로만 보여 줄 수 있는 세션을 탭으로 �
   // 가리는 것은 되는 기능(features)뿐이다: 런타임 이름·앱 이름이 달라도 같은 답
   assert.deepEqual(plan(appCard(ON, { desk_label: 'Something else · x' }), DEFAULTS), { url, raise: false })
   assert.doesNotMatch(block('weburl') + block('latertab'), new RegExp(`${APP}|Ovis|ovis`), '화면 코드는 앱 이름을 알고 있지 않다')
+})
+
+test('클릭 중 확보한 탭은 서버가 확인한 경우에만 이동하고 대체 창을 열었으면 닫는다', async () => {
+  const src = between('async function openCard(id) {', 'async function doAct(')
+  const current = paneUrl(48022, 't4'), actions = [], codes = []
+  const get = store({ ...DEFAULTS, 'whosup-core-target': 'app' })
+  let reply = { ok: true, code: 'focused', window: 'skipped', url: current }
+  const env = {
+    can: () => true, cardById: () => appCard(), clickPlan: (c) => web.clickPlanOf(c, get, []), CLIENT_ID: 'v8',
+    openedTabs: new Map(), T: { going: 'going', webUnavailable: 'unavailable' }, msgOf: (d) => d.code, refresh() {},
+    toast: (...a) => codes.push(a), shownReply: web.shownReply,
+    portFixedUrl: new Function(`${block('weburl')}; return portFixedUrl`)(),
+    holdTab: () => ({ ok: true, fresh: true, win: { location: { replace: (url) => actions.push(url) }, focus() {}, close: () => actions.push('close') } }),
+    post: async (path, body) => { actions.push([path, body.raise, body.web, body.pendingTab]); return { ok: true, data: reply } },
+  }
+  const press = new Function(...Object.keys(env), `let clickN=0; ${src}; return openCard`)(...Object.values(env))
+  await press(7)
+  assert.deepEqual(actions, [['/api/open', true, false, true], current])
+  assert.deepEqual(codes.at(-1), ['focused_tab_only', false])
+  actions.length = 0; reply = { ok: true, code: 'focused_opened', window: 'opened' }
+  await press(7)
+  assert.deepEqual(actions, [['/api/open', true, false, true], 'close'])
+  assert.deepEqual(codes.at(-1), ['unavailable · focused_opened', true])
+})
+
+test('예약한 herdr 탭의 webTemplate은 해당 데스크의 브라우저 저장값뿐이다', async () => {
+  const src = between('async function openCard(id) {', 'async function doAct(')
+  const key = `whosup-open-url:${herdrCard.desk}`, template = 'http://localhost:48055/?pane={pane}'
+  const defaults = { 'whosup-core-target': 'app', 'whosup-web-available': 'on', 'whosup-open-url-on': 'on', 'whosup-raise': 'off', [key]: TEMPLATE(48021) }
+  const press = async (local, card = herdrCard, held = true) => {
+    const lsLocal = store(local), get = (k) => web.storedOf(lsLocal, defaults, k), calls = []
+    const env = {
+      can: () => true, cardById: () => card, lsLocal, storedOf: web.storedOf, clickPlan: (c) => web.clickPlanOf(c, get, Object.keys({ ...defaults, ...local })),
+      CLIENT_ID: 'local', T: {}, toast() {}, refresh() {}, msgOf: () => '', openedTabs: new Map(),
+      holdTab: () => ({ ok: held, fresh: true, win: { close() {} } }),
+      post: async (path, body) => { calls.push(body); return { ok: true, data: { code: 'focused_opened', window: 'opened' } } },
+    }
+    await new Function(...Object.keys(env), `let clickN=0; ${src}; return openCard`)(...Object.values(env))(7)
+    assert.equal(calls.length, 1)
+    return calls[0]
+  }
+  const saved = { [key]: template }
+  const explicit = await press(saved)
+  assert.deepEqual([explicit.pendingTab, explicit.webTemplate], [true, template])
+  saved['whosup-url-scope'] = 'shared'
+  const inactive = await press(saved)
+  assert.equal(saved[key], template)
+  assert.equal(inactive.pendingTab, true)
+  assert.equal(Object.hasOwn(inactive, 'webTemplate'), false)
+  for (const local of [{}, { [key]: '', 'whosup-open-url': template }, { 'whosup-open-url:other': template }]) {
+    const shared = await press(local)
+    assert.equal(shared.pendingTab, true); assert.equal(Object.hasOwn(shared, 'webTemplate'), false)
+  }
+  const blocked = await press({ [key]: template }, herdrCard, false)
+  assert.equal(Object.hasOwn(blocked, 'pendingTab'), false); assert.equal(Object.hasOwn(blocked, 'webTemplate'), false)
+  const core = await press({ [`whosup-open-url:${DESK}`]: template }, appCard())
+  assert.equal(core.pendingTab, true); assert.equal(Object.hasOwn(core, 'webTemplate'), false)
 })
 
 test('U2 누른 결과의 문구: 창을 올리지 않고 탭으로 연 세션은 "브라우저 탭으로 열었다"와 그 까닭을 말한다 — 앱 창을 올렸다고 말하지 않는다', () => {
@@ -265,6 +338,12 @@ const pageOf = ({ saved = DEFAULTS, board, reply, window = fakeWindow(), newStat
 }
 const CORES = [{ name: CORE, app: APP, features: ON }]
 
+test('새 세션에서 바꾼 명령은 설정 저장이 아니라 그 생성 요청 한 번에만 들어간다', async () => {
+  const p = pageOf({ board: { cores: [], cards: [] }, newState: { cwd: '/work', session: 'main', override: '  codex  ' }, reply: { ok: true, data: { ok: true, code: 'opened_new' } } })
+  await p.createSession()
+  assert.deepEqual(p.sent, [['/api/new', { cwd: '/work', session: 'main', command: 'codex' }]])
+})
+
 test('U2 화면의 새 세션(createSession): 탭으로만 보여 줄 수 있는 데스크면 누르는 순간 탭을 잡고 raise:false 로 보낸 뒤, 답의 주소로 그 탭을 보낸다', async () => {
   const told = paneUrl(48055, 't9')
   // 됨: 요청은 raise:false, 빈 탭은 클릭 처리 안에서(첫 await 앞에서) 열리고, 답이 오면 그 주소로 간다. 알림은 탭으로 열었다는 문구
@@ -371,6 +450,9 @@ test('U2 감지한 환경의 앱 코어 한 줄: 탭으로만 보여 줄 수 있
   assert.equal(summary.cores[0].show, undefined, '받은 요약은 고치지 않는다'); assert.equal(s.os, 'darwin')
   assert.deepEqual([later.withCoreShow(null, live, store(DEFAULTS)), later.withCoreShow({ os: 'linux' }, live, store(DEFAULTS))], [null, { os: 'linux' }])
   assert.deepEqual(later.withCoreShow(summary, undefined, store(DEFAULTS)).cores.map((c) => c.show), ['unknown', 'unknown', 'unknown', 'unknown'], '판의 cores 를 못 받았다')
+  // R-18: 원격 화면은 그 세션을 보드 안 창으로 연다 — 앱 창이 앞으로 온다고(보드 컴퓨터 기준) 말하지 않는다
+  assert.deepEqual(later.withCoreShow(summary, live, store(DEFAULTS), true).cores.map((c) => c.show), ['board', 'board', 'unknown', 'unknown'])
+  for (const T of Object.values(I18N)) assert.doesNotMatch(T.envCoreSeen(CORE, APP, 'board'), /창이 앞으로 옵니다|brings the .* to the front|브라우저 탭|browser tab/)
 
   for (const [lang, T] of Object.entries(I18N)) {
     const [tab, app, gone, noapp] = origin.envCoreLines(s, T)
@@ -390,7 +472,7 @@ test('U2 감지한 환경의 앱 코어 한 줄: 탭으로만 보여 줄 수 있
   }
   // 화면: 감지한 환경 요약이 판의 "되는 기능"과 이 브라우저의 값으로 show 를 적은 요약을 쓴다(첫 실행 안내와 설정이 같이 쓴다)
   const fn = between('function envSummaryHtml(v, withReopen, firstRun = false) {', '\nlet frPick = {}')
-  assert.match(fn, /const s = withCoreShow\(v\?\.summary \|\| null, board\?\.cores, lsGet\)/)
+  assert.match(fn, /const s = withCoreShow\(v\?\.summary \|\| null, board\?\.cores, lsGet, board\?\.remote === true\)/)
   assert.match(fn, /envCoreLines\(s, T\)/); assert.match(fn, /envSummaryParts\(s, T, \{ firstRun \}\)/)
 })
 
@@ -451,8 +533,8 @@ test('U4 새 세션 창: 열 데스크가 하나도 없으면 "어느 데스크�
     assert.doesNotMatch(T.newNoDesk + T.newNoDeskHow, /칸|카드|pane|Ovis|Deskview/, `${lang}: 화면 말은 세션·데스크, 앱 이름은 적지 않는다`)
   }
   // 화면: "어느 데스크에" 제목 바로 아래, 단추 줄 앞에 그린다. 열기 단추가 꺼지는 조건은 그대로다
-  const fn = between('function renderNew() {', '// 웹 터미널 프리셋')
-  assert.match(fn, /<div class="sec caps">\$\{T\.which\}<\/div>\$\{newNoDeskLines\(newState\.targets, board\?\.cores, T\)\.map\(\(l\) => `<div class="hint nodesk">\$\{esc\(l\)\}<\/div>`\)\.join\(''\)\}\n\s+<div class="seg">/)
+  const fn = between('function renderNew() {', '\n}\n')
+  assert.match(fn, /<div class="sec caps">\$\{T\.which\}<\/div>\$\{newNoDeskLines\(newState\.targets, board\?\.cores, T\)\.map\(\(l\) => `<div class="hint nodesk">\$\{esc\(l\)\}<\/div>`\)\.join\(''\)\}\n\s+\$\{newState\.ovisApp\?\.installed[\s\S]+?data-start-ovis[\s\S]+?\}\n\s+<div class="seg">/)
   assert.match(fn, /data-create \$\{newState\.cwd\.trim\(\) && newState\.session \? '' : 'disabled'\}/)
 })
 

@@ -7,6 +7,8 @@ import { createServer } from 'node:net'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { startFakeOvis } from '../test-support/fake-ovis.mjs'
+import { ownerFixture } from '../test-support/owner-serve.mjs'
 
 const dir = mkdtempSync(join(tmpdir(), 'wr-'))
 // 가짜 herdr 세션 소켓. 윈도우에서는 처음부터 named pipe 이름으로 적는다 — 플랫폼을 darwin 으로 바꿔 넣은 시험에서도 그대로 붙는다.
@@ -61,6 +63,7 @@ const { _setPlatform } = await import('../src/platform.mjs')
 const { collectAll } = await import('../src/runtime/index.mjs')
 const { autoconfView, createBoardServer, withRaiseWarning } = await import('../src/board/server.mjs')
 const { setAutoValues } = await import('../src/settings.mjs')
+const { evaluate, findOvis } = await import('../src/autoconf.mjs')
 const { openDb } = await import('../src/db.mjs')
 
 // 가짜 herdr 세션 소켓: pane.focus 에 답한다.
@@ -159,6 +162,93 @@ async function board() {
   return { db, srv, url, post, get }
 }
 const settle = async () => { await herdr._raiseSettled(); await new Promise((r) => setImmediate(r)) }
+
+test('owner open and new work like local ones, except that a host window is never raised', async (t) => {
+  reset(0)
+  // Stand-ins for the mac raise path: a raise for the owner would reach this helper instead of a real window.
+  const raised = []
+  macRig(() => '')
+  herdr._setMacOps({ helper: { send: async (...a) => { raised.push(a); return 'ok:100' } }, run: async (file) => (file === '/bin/ps' ? PS : ''), sleep: async () => {} })
+  const db = openDb(':memory:'); t.after(() => db.close())
+  await collectAll(db)
+  const id = db.prepare('SELECT id FROM session WHERE runtime_ref = ?').get(`${SESSION}/p1`).id
+  const { call } = await ownerFixture(t, db)
+  const { setSettings } = await import('../src/settings.mjs')
+  assert.ok(setSettings(db, { agent_cmd: 'fixture-stored-command' }).ok)
+  const opened = await call('/api/open', { body: { id, raise: true, web: false } })
+  assert.equal(opened.body.window, 'skipped')
+  const created = await call('/api/new', { body: { session: SESSION, cwd: homedir(), raise: true } })
+  assert.equal(created.body.code, 'opened_new')
+  assert.equal((await call('/api/new', { body: { session: SESSION, cwd: homedir(), command: 'fixture-request-command' } })).body.code, 'opened_new')
+  assert.deepEqual(calls().filter((c) => c[0] === 'pane run'), [['pane run', 'p9', 'fixture-stored-command'], ['pane run', 'p9', 'fixture-request-command']])
+  assert.deepEqual(focused, [['pane.focus', { pane_id: 'p1' }], ['pane.focus', { pane_id: 'p9' }], ['pane.focus', { pane_id: 'p9' }]])
+  await settle()
+  assert.deepEqual(raised, [], 'no window was raised on the server computer')
+})
+
+test('API 열기: 감지한 Ovis가 살아 있을 때만 브라우저 탭을 쓰고 꺼지면 설정한 터미널 결과를 알려 준다', async () => {
+  reset(0)
+  const { db, srv, post } = await board()
+  const web = await startFakeOvis({ serving: 'herdr' })
+  try {
+    await collectAll(db)
+    const id = db.prepare('SELECT id FROM session WHERE runtime_ref = ?').get(`${SESSION}/p1`).id
+    setAutoValues({ summary: { ovis: [{ confirmed: true, session: SESSION, port: web.port, url: `http://127.0.0.1:${web.port}/?pane={pane}` }] } })
+    const saved = await post('/api/settings', { settings: { front_app: 'off', win_shell: 'pwsh' } })
+    assert.deepEqual([saved.status, herdr.winShell()], [200, 'pwsh'])
+    const open = () => post('/api/open', { id, pendingTab: true, web: false, raise: true })
+    const live = await open()
+    assert.deepEqual([live.body.code, live.body.window], ['focused_browser', 'skipped'])
+    await web.close()
+    const down = await open()
+    assert.deepEqual([down.body.code, down.body.window], ['focused_off', 'off'])
+    assert.deepEqual(focused, Array.from({ length: 2 }, () => ['pane.focus', { pane_id: 'p1' }]))
+  } finally { await web.close(); setAutoValues(null); srv.close(); herdr.setWinShell('auto') }
+})
+
+test('Windows Ovis: 서명·웹 열림을 확인한 후보를 한 데스크에 명시 연결한 경우에만 저장·탭 이동한다', async () => {
+  reset(0)
+  const { db, srv, post, get } = await board()
+  const servers = await Promise.all([
+    startFakeOvis({ serving: 'herdr', boot: 'first' }), startFakeOvis({ serving: 'herdr', signed: false }),
+    startFakeOvis({ serving: 'herdr-core', core: 'other' }), startFakeOvis({ serving: 'herdr', locked: true }),
+  ])
+  const [candidate, unsigned, core, locked] = servers
+  const url = (s) => `http://localhost:${s.port}/?pane={pane}`
+  const key = `open_url:${SESSION}`
+  try {
+    // Pin the list of ports and registry home; all probes use real HTTP against only our fixtures.
+    const ovis = await findOvis('win32', {}, { home: dir, ports: servers.map((s) => s.port) })
+    const detection = evaluate({ platform: 'win32', env: { SESSIONNAME: 'Console' }, herdr: { found: true, sessions: [SESSION, 'side'].map((name) => ({ name, status: 'running' })) }, ovis })
+    setAutoValues(detection)
+    const options = (await get('/api/settings')).autoconf.summary.ovis
+    assert.ok(options.every((o) => !o.confirmed && !o.session && !o.url))
+    assert.deepEqual(options.filter((o) => o.manual_url).map((o) => o.port), [candidate.port])
+    assert.ok(!Object.hasOwn(detection.values, key))
+    await collectAll(db)
+    const id = db.prepare('SELECT id FROM session WHERE runtime_ref = ?').get(`${SESSION}/p1`).id
+    const save = (settings) => post('/api/settings', { settings })
+    const open = (extra = {}) => post('/api/open', { id, pendingTab: true, web: false, raise: true, ...extra })
+    await save({ front_app: 'off' })
+    for (const bad of [{ open_url: url(candidate) }, { 'open_url:unknown': url(candidate) }, { [key]: 'https://unrelated.invalid/?pane={pane}' },
+      ...[unsigned, core, locked].map((s) => ({ [key]: url(s) })), { [key]: url(candidate), 'open_url:side': url(candidate) }]) {
+      assert.equal((await save({ click_target: 'web', ...bad })).status, 400, JSON.stringify(bad))
+    }
+    assert.equal((await open()).body.code, 'focused_off')
+    for (const s of [unsigned, core, locked]) {
+      const n = s.requests.length
+      assert.equal((await open({ webTemplate: url(s) })).body.code, 'focused_off')
+      assert.equal(s.requests.length, n, 'an address from the request does not choose a probe target')
+    }
+    assert.equal((await open({ webTemplate: url(candidate) })).body.code, 'focused_browser', 'browser-only explicit association')
+    assert.equal((await save({ click_target: 'web', [key]: url(candidate) })).status, 200)
+    assert.equal((await open()).body.code, 'focused_browser')
+    assert.equal((await save({ 'open_url:side': url(candidate) })).status, 400)
+    await candidate.close()
+    servers.push(await startFakeOvis({ serving: 'herdr', port: candidate.port, boot: 'replacement' }))
+    assert.equal((await open()).body.code, 'focused_off', 'same port, different running bridge since detection')
+  } finally { await Promise.all(servers.map((s) => s.close())); setAutoValues(null); srv.close() }
+})
 
 test('⑧ /api/board: 경고가 없으면 둘 다 null, 생기면 raise_warning(종류)과 raise_warning_app(권한 대상 앱 이름)이 함께 실린다', async () => {
   reset(0)
