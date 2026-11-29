@@ -34,14 +34,15 @@ test('I-10: 읽기 전용이면 폴더 목록(GET /api/folders·/api/dirs)도 co
 
 test('I-10: 열기·확인함·이어서 열기·알림 클릭·키보드가 모두 can()을 지난다', () => {
   const html = readFileSync(new URL('../src/board/index.html', import.meta.url), 'utf8')
-  for (const fn of ['openCard', 'doAct', 'resumeCard', 'showNew', 'saveSettings', 'createSession']) assert.match(html, new RegExp(`async function ${fn}\\([^)]*\\) \\{\\n\\s+if \\(!can\\(\\)\\)`), fn)
+  for (const fn of ['openCard', 'doAct', 'resumeCard', 'saveSettings']) assert.match(html, new RegExp(`async function ${fn}\\([^)]*\\) \\{\\n\\s+if \\(!can\\(\\)\\)`), fn)
+  for (const fn of ['showNew', 'createSession']) assert.ok(html.includes(`async function ${fn}() {\n  if (!can('/api/new'))`), fn)
   assert.doesNotMatch(html, /async function markSeen/, '확인함은 doAct 경로 하나로(실패하면 토스트)')
   assert.match(html, /read_only:/)
 })
 
 test('I-10: 읽기 전용 화면은 + 새 세션 버튼을 숨기고, 설정에는 언어만 두고 저장 버튼을 내지 않는다', () => {
   const html = readFileSync(new URL('../src/board/index.html', import.meta.url), 'utf8')
-  assert.match(html, /querySelector\('\[data-new\]'\)\.hidden = Boolean\(ro\)/)
+  assert.match(html, /querySelector\('\[data-new\]'\)\.hidden = !can\('\/api\/new'\)/)
   const fn = html.match(/async function showSettings\(\) \{[\s\S]*?\n\}\n/)[0]
   const ro = fn.match(/if \(!can\(\)\) \{([\s\S]*?)\n  \}/)
   assert.ok(ro, 'showSettings에 읽기 전용 분기가 있다')

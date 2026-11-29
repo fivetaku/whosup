@@ -41,11 +41,15 @@ export function startFakeCore(path) {
   const terminals = new Map()
   const screens = new Map()
   const calls = []
+  const written = []   // 터미널에 실제로 들어간 글·키(거절된 요청은 여기 없다)
   const subs = new Set()
   let seq = 0
   let next = 1
   const emit = (type, terminal, data = {}) => { for (const s of subs) s.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { type, terminal, seq: ++seq, data } })}\n`) }
   const notFound = (t) => ({ code: -32000, message: `no terminal "${t}"`, data: { kind: 'not_found', hint: 'see `hc ls --all`' } })
+  const refuse = (kind, message) => ({ error: { code: -32000, message, data: { kind, hint: 'nothing was typed' } } })
+  // 진짜 코어의 보내기 규칙(2026-11-26 격리 코어 실측): 끝난 터미널은 finished, 막힌 프로그램은 force 없이 blocked,
+  // if 가 지금 상태와 다르면 status_mismatch — 셋 다 아무것도 치지 않는다. 키는 막힌 프로그램에도 들어간다.
   const handle = (method, p, sock) => {
     calls.push({ method, params: p })
     const t = p.terminal ? terminals.get(p.terminal) : null
@@ -54,8 +58,20 @@ export function startFakeCore(path) {
       case 'terminal.list': return { result: { hidden_finished: 0, terminals: [...terminals.values()].filter((x) => p.all || x.state === 'live') } }
       case 'terminal.get': return { result: t }
       case 'terminal.read': return { result: { complete: true, how: 'screen', text: screens.get(p.terminal) || '' } }
-      case 'terminal.send': return { result: { started: null, status: t.status?.state ?? null, turn: t.turn } }
-      case 'terminal.keys': return { result: { status: t.status?.state ?? null, turn: t.turn } }
+      case 'terminal.send': {
+        if (t.state !== 'live') return refuse('finished', `${t.address} has finished`)
+        if (t.status?.state === 'blocked' && !p.force) return refuse('blocked', `${t.address} is blocked`)
+        if (p.if != null && t.status?.state !== p.if) return refuse('status_mismatch', `${t.address} is ${t.status?.state ?? 'silent'}, not ${p.if}`)
+        const status = t.status?.state ?? null
+        written.push({ terminal: t.address, text: p.text })
+        return { result: { started: null, status, turn: t.turn } }
+      }
+      case 'terminal.keys': {
+        if (t.state !== 'live') return refuse('finished', `${t.address} has finished`)
+        const status = t.status?.state ?? null
+        written.push({ terminal: t.address, keys: p.keys })
+        return { result: { status, turn: t.turn } }
+      }
       case 'terminal.label': Object.assign(t.labels, p.labels || {}); return { result: t }
       case 'terminal.kill': Object.assign(t, { state: 'finished', reason: 'killed', exit_code: 1, finished_ms: Date.now() }); emit('finished', t.address); return { result: t }
       case 'terminal.run': {
@@ -92,7 +108,7 @@ export function startFakeCore(path) {
   // 윈도우: 코어처럼 named pipe(\\.\pipe\<경로>)에서 듣고, 소켓 파일 자리에는 표시 파일을 둔다(available()가 그 파일을 본다 — herdr와 같은 규칙이라는 가정).
   const win = process.platform === 'win32'
   return new Promise((resolve) => server.listen(win ? pipeName(path) : path, () => { if (win) writeFileSync(path, 'fake-core'); resolve(Object.assign(api, {
-    path, terminals, screens, calls,
+    path, terminals, screens, calls, written,
     emitRaw(line) { for (const s of subs) s.write(line) },
     add(t) { terminals.set(t.address, t); emit('created', t.address); return t },
     set(address, patch) { Object.assign(terminals.get(address), patch); emit('status', address, { status: terminals.get(address).status }) },

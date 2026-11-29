@@ -214,7 +214,7 @@ test('리뷰 2 줄 맞추기: 늦은 답 뒤에 서느라 제 답을 못 받았�
   } finally { stuck.h.stop() }
 })
 
-test('리뷰 2 줄 맞추기: 윈도우 도우미 방식(ordered 없음)은 예전 그대로다 — 시간 초과된 자리를 줄에서 빼고 "late" 를 말하지 않는다', async () => {
+test('줄 맞추기: ordered 옵션을 끈 도우미와 켠 도우미의 시간 초과 처리', async () => {
   const plain = fakeHelper()
   const mac = fakeHelper({ ordered: true })
   try {
@@ -230,12 +230,12 @@ test('리뷰 2 줄 맞추기: 윈도우 도우미 방식(ordered 없음)은 예�
   } finally { plain.h.stop(); mac.h.stop() }
 })
 
-test('리뷰 2 줄 맞추기: 맥 상주 도우미만 버리는 자리 방식으로 띄운다(윈도우 도우미를 띄우는 줄은 그대로)', async () => {
+test('줄 맞추기: 두 운영체제 모두 늦은 응답을 다음 요청의 성공으로 오인하지 않는다', async () => {
   const { readFileSync } = await import('node:fs')
   const src = readFileSync(new URL('../src/runtime/herdr.mjs', import.meta.url), 'utf8')
   assert.match(src, /\nconst macHelper = new Helper\('mac', [^\n]*, \{ ordered: true \}\)\n/)
   const winLine = src.split('\n').find((l) => l.includes("new Helper('win'"))
-  assert.ok(winLine && !winLine.includes('ordered'), '윈도우 도우미는 예전 방식 그대로')
+  assert.match(winLine, /ordered: true/)
 })
 
 test('리뷰 2: 늦은 답이 섞여도 다른 세션의 창 상태로 판정하지 않는다(실제 줄 맞추기 + 서버 판정)', async () => {
@@ -254,7 +254,7 @@ test('리뷰 2: 늦은 답이 섞여도 다른 세션의 창 상태로 판정하
   const waits = [150]   // 첫 요청만 짧게 끊는다(서버의 3초 한도 대신), 그 뒤는 답이 올 때까지
   herdr._setMacOps({
     helper: { send: (line) => { sent.push(line); return h.send(line, waits.shift() ?? LONG) } },
-    run: async (file, args) => { if (file === '/bin/ps') return PS; runs.push(/System Events/.test(args.join('\n')) ? `precise:${args.at(-1)}` : file === '/usr/bin/open' ? 'reopen' : `other:${args.at(-1)}`); return '' },
+    run: async (file, args) => { if (file === '/bin/ps') return PS; const precise = /System Events/.test(args.join('\n')); runs.push(precise ? `precise:${args.at(-1)}` : file === '/usr/bin/open' ? 'reopen' : `other:${args.at(-1)}`); return precise ? args.at(-1) : '' },
     sleep: async () => {},
   })
   herdr.setFrontApp('')

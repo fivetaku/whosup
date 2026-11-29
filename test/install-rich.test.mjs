@@ -221,7 +221,7 @@ test('rich 화면 · 영어 · 80칸 · Herdr 앱 길: 첫 실행 안내의 질�
     assert.equal(a.code, 0, a.raw); assert.equal(a.stty, 'same'); assert.deepEqual(r.envCalls(), ['herdr-app'])
     const screen = finalScreen(a.raw)
     const at = (re) => screen.findIndex((l) => re.test(l))
-    const seen = at(/^ {2}✓ Detected: .*Herdr app/), picked = at(/^ {2}✓ Herdr app sessions open in: terminal window$/)
+    const seen = at(/^ {2}✓ Detected: .*Herdr app/), picked = at(/^ {2}✓ Herdr app sessions open in: terminal$/)
     assert.ok(seen > 0 && picked === seen + 1, `감지한 것 바로 아래 접힌 줄\n${screen.join('\n')}`)
     assert.equal(at(/Where should a click/), -1, '접힌 메뉴는 화면에 남지 않는다'); assert.doesNotMatch(a.raw, /Type a number|Saved:/)
     assert.deepEqual(JSON.parse(readFileSync(join(r.home, '.config', 'whosup', 'setup.json'), 'utf8')).choices, { core_target: 'terminal' })

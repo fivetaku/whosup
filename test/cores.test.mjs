@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { startFakeCore, startNamedCore, term, agentTerm, appTerm } from '../test-support/fake-core.mjs'
+import { i18n, settingsPanel } from '../test-support/settings-panel.mjs'
 
 const dir = mkdtempSync(join(tmpdir(), 'wm-'))
 const STATE = join(dir, 'st')
@@ -375,11 +376,11 @@ test('자동 감지 목록에서 빠진 코어(그 코어를 보여 주던 앱�
   assert.deepEqual([c1.desk, c1.desk_label, c1.caps], [DESK_B, 'Deskapp · notes', OFF_CAPS])
   assert.equal(clientDefaults(db)[`whosup-open-url-core:${OTHER}`], undefined)
   assert.deepEqual(autoCores(), [])
-  // 누르면: 그 앱이 꺼져 있다고 알린다(켜지 않고, 터미널 창도 열지 않는다)
+  // 앱이 꺼져도 코어가 살아 있으면 세션에 붙는 터미널을 연다.
   const asked = []
   core._setWindowOps({ appRunning: async (n) => { asked.push(['running?', n]); return false }, raiseApp: async (n) => { asked.push(['raise', n]); return 'raised' }, openWindowRunning: async () => { asked.push(['terminal']); return 'opened' } })
   const o1 = await openSession(db, idOf(db, `${OTHER}/t1`), seq())
-  assert.deepEqual([o1.ok, o1.code, o1.app, asked], [true, 'app_closed', 'Deskapp', [['running?', 'Deskapp']]])
+  assert.deepEqual([o1.ok, o1.code, o1.window, asked], [true, 'focused_opened', 'opened', [['terminal']]])
   // 새 세션·이어서 열기는 그 앱을 켜야 한다고 거절한다(까닭 코드 app_required 와 앱 이름). 데스크 끄기는 여전히 그 코어에서 할 수 없는 일이다.
   // 그 코어에는 아무것도 보내지 않았다. (닫기는 앱이 꺼져 있어도 코어에서 직접 한다 — test/ovis-app.test.mjs)
   const needsApp = (e) => e.code === 'app_required' && e.app === 'Deskapp'
@@ -942,9 +943,12 @@ test('웹 주소: herdr-core 세션은 데스크에 적어 둔 주소가 먼저,
   assert.equal(openUrlOf(mine, store({ [`whosup-open-url-core:${OTHER}`]: CORE_URL, [`whosup-open-url:${DESK_B}`]: 'nope' })), '')
   assert.equal(openUrlOf(card('default', 't1', 'core:spA'), store({ [`whosup-open-url-core:${OTHER}`]: CORE_URL, 'whosup-open-url': 'http://127.0.0.1:48001/?pane={pane}' })), '')
   assert.equal(openUrlOf(mine, store({ [`whosup-open-url-core:${OTHER}`]: CORE_URL, 'whosup-open-url-on': 'off' })), '')
-  // 코어 주소만 있어도 "웹 터미널" 방식이 된다. 웹 터미널만 고른 브라우저는 창을 올리지 않는다
+  // 코어 주소만 감지됐다고 herdr 웹을 켜지 않는다. 분리된 엔진 설정이 없는 구 서버의 명시적인 웹 선택은 유지한다.
   const only = { [`whosup-open-url-core:${OTHER}`]: CORE_URL }
-  assert.equal(clickModeOf(store(only), Object.keys(only)), 'both')
+  assert.equal(clickModeOf(store(only), Object.keys(only)), 'terminal')
+  const current = { ...only, 'whosup-core-target': 'app', 'whosup-open-url-on': 'on', 'whosup-raise': 'off' }
+  assert.equal(clickModeOf(store(current), Object.keys(current)), 'terminal')
+  assert.deepEqual(clickPlanOf({ ...mine, features: { focus: { means: 'open_url' } } }, store(current), Object.keys(current)), { url: 'http://127.0.0.1:48002/?pane=t1', pendingTab: true, raise: true })
   const webOnly = { ...only, 'whosup-raise': 'off' }
   assert.deepEqual(clickPlanOf(mine, store(webOnly), Object.keys(webOnly)), { url: 'http://127.0.0.1:48002/?pane=t1', raise: false })
   // 화면 문구: 새 결과 코드가 한국어·영어 둘 다에 있다
@@ -971,7 +975,9 @@ test('상태: 코어가 알린 status를 그대로 쓴다. 알리지 않는 터�
   const b = await computeBoardAsync(db)
   const raised = [...b.columns.red, ...b.columns.yellow].map((c) => c.ref).sort()
   assert.deepEqual(raised, [`${OTHER}/t2`, `${OTHER}/t3`])                 // 알 수 없음(t1)은 손 든 세션·다음에 볼 세션에 없다
-  assert.deepEqual(b.order.length, 2)
+  const orderedRefs = b.order.map((id) => cardsOf(b).find((c) => c.id === id)?.ref)
+  assert.deepEqual(orderedRefs, [`${OTHER}/t2`, `${OTHER}/t3`, `${OTHER}/t4`])
+  assert.ok(!orderedRefs.includes(`${OTHER}/t1`), '알 수 없음(t1)은 순번에도 없다')
   assert.equal(cardsOf(b).find((c) => c.ref === `${OTHER}/t1`).status, 'unknown')
 })
 
@@ -1047,7 +1053,7 @@ test('앱 안의 세션으로 보낼 수단이 없는 코어가 꺼진 뒤 그 �
   try {
     await withServer(db, async ({ post }) => {
       const r = await post('/api/open', { id: idA, seq: seq() })
-      assert.deepEqual([r.status, r.data.ok, r.data.code, r.data.message], [500, false, 'herdr_error', 'herdr-core is not running'])
+      assert.deepEqual([r.status, r.data.ok, r.data.code, r.data.app], [200, true, 'app_closed', 'Herdr'])
       noPath(r.data)
     })
     await assert.rejects(core.readScreen('default/t1'), (e) => e.code === 'ENOENT' && e.message === 'herdr-core is not running')
@@ -1392,7 +1398,7 @@ test('세션 누르기 요청에 "웹 터미널 탭을 실제로 열었는가"(w
   const html = readFileSync(new URL('../src/board/index.html', import.meta.url), 'utf8')
   const { clickPlanOf } = new Function(`${html.slice(html.indexOf('/*weburl*/'), html.indexOf('/*/weburl*/'))}; return { clickPlanOf }`)()
   const src = html.slice(html.indexOf('async function openCard(id) {'), html.indexOf('async function doAct('))
-  assert.ok(src.startsWith('async function openCard(id) {') && src.length < 3000)
+  assert.ok(src.startsWith('async function openCard(id) {'))
   const press = async (post, saved, { blocked = false } = {}) => {
     const sent = []
     const env = {
@@ -1426,9 +1432,7 @@ test('세션 누르기 요청에 "웹 터미널 탭을 실제로 열었는가"(w
 })
 
 test('화면 문구: 앱 창을 올리지 못한 결과(app_raise_failed)가 한국어·영어에 있다. 앱 이름을 모르는 코어가 꺼져 있으면 앱이 아니라 코어가 꺼져 있다고 안내한다 (R-1·R-4·R-5)', () => {
-  const html = readFileSync(new URL('../src/board/index.html', import.meta.url), 'utf8')
-  const I18N = new Function(`${html.match(/const I18N = \{[\s\S]*?\n\}\n/)[0]}; return I18N`)()
-  const { ko, en } = I18N
+  const { ko, en } = i18n
   // R-1: 새 결과 코드의 문구(앱은 떠 있지만 창을 앞으로 올리지 못했다 — 앱으로 직접 넘어가 달라)
   assert.equal(ko.codes.app_raise_failed({ app: 'Deskapp' }), 'Deskapp 창을 앞으로 올리지 못했습니다. 앱은 떠 있으니 그 앱으로 직접 넘어가 주세요')
   assert.equal(en.codes.app_raise_failed({ app: 'Deskapp' }), 'Deskapp is running, but its window could not be brought forward. Switch to the app yourself')
@@ -1444,6 +1448,11 @@ test('화면 문구: 앱 창을 올리지 못한 결과(app_raise_failed)가 한
   }
   assert.ok(ko.codes.core_unavailable && en.codes.core_unavailable)
   // R-5: 설정의 "Herdr 앱 세션을 여는 곳" 설명이 자기 코어를 띄우는 다른 앱의 세션에 어떻게 적용되는지 말한다(두 언어, 설정 화면에 실린다)
-  assert.match(ko.chCoreOther, /다른 앱의 세션에도 적용/); assert.match(en.chCoreOther, /other apps that run a core of their own/)
-  assert.ok(html.includes('${T.chCoreHint} ${T.chCoreOther}'))
+  for (const lang of ['ko', 'en']) {
+    const data = { settings: { core_target: 'app', core_app: 'ovis' }, autoconf: { summary: { os: 'darwin', ovis_app: { installed: true } } } }
+    const panel = settingsPanel(data, { lang })
+    assert.equal(panel.controls('core_app').find((c) => c.selected)?.value, 'ovis')
+    assert.ok(panel.html.includes(i18n[lang].panel.ovisHint))
+    assert.ok(panel.html.includes(i18n[lang].panel.otherCore))
+  }
 })

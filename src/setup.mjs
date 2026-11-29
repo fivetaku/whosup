@@ -53,10 +53,10 @@ export function pickLang(env = process.env) {
 export const TEXT = {
   ko: {
     envTerm: '터미널 앱', envApp: 'Herdr 앱',
-    envTermDef: (os) => os === 'win32' ? 'PowerShell(기본)' : os === 'darwin' ? 'Terminal(기본)' : '창 올리기 없음',
-    clickLabel: '세션을 여는 곳', clickTerminal: '터미널 창', clickWeb: '웹 터미널', clickBoth: '둘 다',
-    chClickOnly: '웹 터미널(ovis 등)을 감지하면 여기에 선택지가 더 생깁니다.', chClickWeb: (l) => `감지한 웹 터미널: ${l}`,
-    chShowing: '지금 herdr를 띄운 앱', chRaiseOnly: '떠 있는 창만 올림', chAutoNote: '그때그때 herdr를 띄운 앱', chNotFound: '감지되지 않음',
+    envTermDef: (os) => os === 'win32' ? '윈도우 기본 터미널' : os === 'darwin' ? 'Terminal(기본)' : '창 올리기 없음',
+    clickLabel: '세션을 여는 곳', clickTerminal: '터미널', clickWeb: '웹',
+    chClickOnly: 'Ovis가 감지되면 웹을 고를 수 있습니다.', chClickWeb: (l) => `감지한 서버: ${l}. 웹으로 열 수 없으면 터미널에서 엽니다.`,
+    chShowing: '지금 herdr를 띄운 앱', chRaiseOnly: '떠 있는 창만 올림', chAutoNote: (os) => os === 'win32' ? 'Windows Terminal이 있으면 그 앱을, 없으면 윈도우 기본 터미널을 씁니다.' : '그때그때 herdr를 띄운 앱', chWinDefault: '윈도우 기본 터미널',
     chCore: 'Herdr 앱 세션을 여는 곳', chCoreApp: 'Herdr 앱', chCoreHint: 'Herdr 앱에 있는 세션을 누르면 어디서 열지 정합니다. Herdr 앱을 골라도 앱 창이 없으면 터미널 창에서 엽니다.',
     appLabel: '터미널 앱', appAuto: '자동', cmdLabel: '세션을 열 때 실행할 명령',
     // 자기 herdr-core 코어를 띄우는 앱의 세션(보기와 앱 창 올리기만). app = 그 앱 이름(못 찾았으면 비어 있다 — 코어 이름으로 말한다).
@@ -72,7 +72,6 @@ export const TEXT = {
     askApp: '세션을 눌렀을 때 앞으로 올릴 앱',
     askCore: 'Herdr 앱에 있는 세션을 누르면 어디에서 열지',
     askCmd: '새 세션에서 띄울 에이전트',
-    autoNote: '정해 두지 않음: 그때그때 herdr가 떠 있는 앱',
     raiseNote: '떠 있는 창만 앞으로 올림, 새 창은 못 엶',
     intro: 'Enter만 치면 * 표시한 값을 그대로 씁니다. 번호를 치면 그 값으로 정합니다.',
     // 다시 묻는 실행(WHOSUP_SETUP·--force·손 실행): Enter는 '자동 감지로 되돌리기'가 아니라 '지금 설정 그대로'다(전에 정한 값은 DB에 남는다).
@@ -215,10 +214,10 @@ export const TEXT = {
   },
   en: {
     envTerm: 'terminal app', envApp: 'Herdr app',
-    envTermDef: (os) => os === 'win32' ? 'PowerShell (default)' : os === 'darwin' ? 'Terminal (default)' : 'no window raising',
-    clickLabel: 'Sessions open in', clickTerminal: 'terminal window', clickWeb: 'web terminal', clickBoth: 'both',
-    chClickOnly: 'More choices show up here once a web terminal (ovis and the like) is detected.', chClickWeb: (l) => `Detected web terminal: ${l}`,
-    chShowing: 'showing herdr now', chRaiseOnly: 'raises open windows only', chAutoNote: 'whichever app shows herdr', chNotFound: 'not detected',
+    envTermDef: (os) => os === 'win32' ? 'Windows default terminal' : os === 'darwin' ? 'Terminal (default)' : 'no window raising',
+    clickLabel: 'Sessions open in', clickTerminal: 'terminal', clickWeb: 'web',
+    chClickOnly: 'Web is available when Ovis is detected.', chClickWeb: (l) => `Detected: ${l}. If the web session cannot open, it opens in a terminal.`,
+    chShowing: 'showing herdr now', chRaiseOnly: 'raises open windows only', chAutoNote: (os) => os === 'win32' ? 'Windows Terminal if installed, otherwise the Windows default terminal' : 'whichever app shows herdr', chWinDefault: 'Windows default terminal',
     chCore: 'Herdr app sessions open in', chCoreApp: 'Herdr app', chCoreHint: 'Where a click on a session of the Herdr app opens it. With Herdr app chosen and no app window open, it opens in a terminal window.',
     appLabel: 'Terminal app', appAuto: 'auto', cmdLabel: 'Command to run in a new session',
     // sessions of an app that runs a herdr-core core of its own (viewing and raising the app window only). app = its name ('' when not found: the core is named instead).
@@ -234,7 +233,6 @@ export const TEXT = {
     askApp: 'the app brought to the front when you click a session',
     askCore: 'where a click on a Herdr app session opens it',
     askCmd: 'the agent a new session starts',
-    autoNote: 'not fixed: whichever app is showing herdr at that moment',
     raiseNote: 'brings an open window forward, cannot open a new one',
     intro: 'Enter keeps the value marked *. A number sets your own choice.',
     // asking again (WHOSUP_SETUP · --force · run by hand): Enter leaves the item as it is set now, it does not go back to auto-detect.
@@ -423,23 +421,21 @@ export function setupRows(view, T, { firstRun = false } = {}) {
   const rows = []
   const web = (Array.isArray(s.ovis) ? s.ovis : []).filter((x) => x.confirmed && x.session)
   const click = [{ value: 'terminal', label: T.clickTerminal }]
-  if (web.length) click.push({ value: 'web', label: T.clickWeb }, { value: 'both', label: T.clickBoth })
-  rows.push({ key: 'click_target', label: T.clickLabel, hint: web.length ? T.chClickWeb(web.map((x) => `ovis ${x.port} ↔ ${x.session}`).join(', ')) : T.chClickOnly, options: click, value: click.some((x) => x.value === cur('click_target')) ? cur('click_target') : 'terminal' })
+  if (web.length) click.push({ value: 'web', label: T.clickWeb })
+  rows.push({ key: 'click_target', label: T.clickLabel, hint: web.length ? T.chClickWeb(web.map((x) => `Ovis ${x.port} ↔ ${x.session}`).join(', ')) : T.chClickOnly, options: click, value: click.some((x) => x.value === cur('click_target')) ? cur('click_target') : 'terminal' })
   const apps = Array.isArray(o.terminal_apps) ? o.terminal_apps : []
   if (apps.length && deskOn(s)) {
-    const opts = apps.map((a) => ({ value: a.name, label: a.name, note: a.showing ? T.chShowing : a.opens_new ? '' : T.chRaiseOnly }))
+    const opts = apps.map((a) => ({ value: a.name, label: s.os === 'win32' && a.name === 'default' ? T.chWinDefault : a.name, note: a.showing ? T.chShowing : a.opens_new ? '' : T.chRaiseOnly }))
     const v = cur('front_app')
     const same = (x) => x.value.toLowerCase() === v.toLowerCase()
-    if (v && v.toLowerCase() !== 'off' && !opts.some(same)) opts.push({ value: v, label: v })
-    opts.push({ value: '', label: T.appAuto, note: T.chAutoNote })
+    opts.push({ value: '', label: T.appAuto, note: T.chAutoNote(s.os) })
     rows.push({ key: 'front_app', label: T.appLabel, hint: '', options: opts, value: (v && opts.find(same)?.value) || '' })
   }
   if (appCoreOn(s)) rows.push({ key: 'core_target', label: T.chCore, hint: T.chCoreHint, options: [{ value: 'app', label: T.chCoreApp }, { value: 'terminal', label: T.clickTerminal }], value: cur('core_target') === 'terminal' ? 'terminal' : 'app' })
   const agents = Array.isArray(o.agents) ? o.agents : []
   const cmd = cur('agent_cmd')
   const cmds = agents.map((a) => ({ value: a, label: a }))
-  if (cmd && !cmds.some((x) => x.value === cmd)) cmds.unshift({ value: cmd, label: cmd, note: ch.agent_cmd?.origin?.source === 'default' ? T.chNotFound : '' })
-  if (cmds.length) rows.push({ key: 'agent_cmd', label: T.cmdLabel, hint: '', options: cmds, value: cmd || cmds[0].value })
+  if (cmds.length) rows.push({ key: 'agent_cmd', label: T.cmdLabel, hint: '', options: cmds, value: agents.includes(cmd) ? cmd : cmds[0].value })
   return firstRun ? rows.filter((r) => r.options.filter((o) => o.value !== '').length >= 2) : rows
 }
 // 물을 줄: 고를 것이 실제로 둘 이상인 줄만. '자동'(값 '')은 고를 것으로 세지 않는다 — 터미널 앱이 하나뿐이면 자동과 같은 뜻이다.
@@ -448,7 +444,7 @@ export function setupRows(view, T, { firstRun = false } = {}) {
 //   '자동' 선택지와 '떠 있는 창만 올림' 덧붙임은 뜻을 풀어 쓴 말로 바꾼다. 감지한 웹 터미널 목록은 위의 감지 요약에 있어 다시 싣지 않는다.
 const ASK = { click_target: 'askClick', front_app: 'askApp', core_target: 'askCore', agent_cmd: 'askCmd' }
 export function questionsOf(rows, T = null) {
-  const noteOf = (r, o) => (!T ? o.note : r.key === 'front_app' && o.value === '' ? T.autoNote : o.note && o.note === T.chRaiseOnly ? T.raiseNote : o.note)
+  const noteOf = (r, o) => (!T ? o.note : o.note && o.note === T.chRaiseOnly ? T.raiseNote : o.note)
   return rows.filter((r) => SETUP_KEYS.includes(r.key) && r.options.filter((o) => o.value !== '').length >= 2)
     .map((r) => ({ key: r.key, label: r.label, ask: T ? T[ASK[r.key]] : '', options: r.options.map((o) => ({ ...o, note: noteOf(r, o) })), value: r.value, preset: Math.max(0, r.options.findIndex((o) => o.value === r.value)) + 1 }))
 }
@@ -571,6 +567,8 @@ export function readSetup(file) {
     const o = JSON.parse(readFileSync(file, 'utf8'))
     if (!o || typeof o !== 'object' || Array.isArray(o) || o.version !== SETUP_VERSION || typeof o.at !== 'string' || !o.at) return null
     const choices = o.choices && typeof o.choices === 'object' && !Array.isArray(o.choices) ? o.choices : {}
+    // 옛 '둘 다'는 터미널로 가져온다. 보드 가져오기와 CLI 재설치의 이어 쓰기가 같은 파일을 같은 뜻으로 읽는다.
+    if (choices.click_target === 'both') choices.click_target = 'terminal'
     // done: 첫 실행 안내를 끝까지 답했다는 표시(true일 때만 싣는다 — 그 표시가 없는 옛 파일은 지금까지와 같다)
     return { version: o.version, at: o.at, choices, ...(o.done === true ? { done: true } : {}) }
   } catch { return null }

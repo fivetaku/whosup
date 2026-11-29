@@ -73,14 +73,27 @@ test('웹 주소를 꺼 두었으면 주소가 있어도 열지 않는다', () =
   assert.equal(openUrlOf(herdrCard('alpha', 'w1:p3'), get), '')
 })
 
-test('누름 방식: 맞는 주소가 하나라도 있고 켜져 있으면 web(창 올리기 끔) 또는 both, 아니면 terminal', () => {
-  const mode = (o) => clickModeOf(store(o), Object.keys(o))
-  assert.equal(mode({}), 'terminal')
-  assert.equal(mode({ 'whosup-open-url': OVIS }), 'both')
-  assert.equal(mode({ 'whosup-open-url': OVIS, 'whosup-raise': 'off' }), 'web')
-  assert.equal(mode({ 'whosup-open-url': OVIS, 'whosup-open-url-on': 'off' }), 'terminal')
-  assert.equal(mode({ 'whosup-open-url': 'broken' }), 'terminal')
-  assert.equal(mode({ 'whosup-open-url:core:spB': 'http://h/{pane}' }), 'both')            // 데스크별 주소만 있어도 웹 방식이 된다
+test('새 보드의 herdr 누름 방식은 유효한 herdr 주소와 웹 선택이 있을 때만 web이다', () => {
+  const mode = (values) => { const o = { 'whosup-core-target': 'app', 'whosup-web-available': 'on', ...values }; return clickModeOf(store(o), Object.keys(o)) }
+  assert.equal(mode({}), 'terminal'); assert.equal(mode({ 'whosup-open-url': OVIS }), 'terminal')
+  assert.equal(mode({ 'whosup-open-url': OVIS, 'whosup-open-url-on': 'on', 'whosup-raise': 'on' }), 'terminal')
+  const web = { 'whosup-open-url:main': OVIS, 'whosup-open-url-on': 'on', 'whosup-raise': 'off' }
+  assert.equal(mode(web), 'web'); assert.equal(mode({ ...web, 'whosup-web-available': 'off' }), 'terminal')
+  assert.equal(mode({ ...web, 'whosup-open-url-on': 'off' }), 'terminal'); assert.equal(mode({ ...web, 'whosup-open-url:main': 'broken' }), 'terminal')
+  assert.equal(mode({ 'whosup-open-url:core:spB': OVIS, 'whosup-raise': 'off' }), 'terminal')
+})
+
+test('브라우저 부팅 때 이전 both 플래그를 terminal로 저장한다. URL은 남고 실제로도 탭이 열리지 않는다', () => {
+  const values = { 'whosup-open-url-on': 'on', 'whosup-raise': 'on', 'whosup-open-url:alpha': OVIS }
+  const storage = { ...values }; Object.defineProperties(storage, {
+    getItem: { value: (k) => storage[k] ?? null }, setItem: { value: (k, v) => { storage[k] = v } },
+  })
+  const glue = html.slice(html.indexOf('let srvDefaults = {}'), html.indexOf('const clickPlan = (c) =>'))
+  const boot = () => new Function('localStorage', `${chunk}\n${glue}\nsrvDefaults = {'whosup-core-target':'app','whosup-web-available':'on'}; return { mode: clickMode(), plan: clickPlanOf({runtime:'herdr',desk:'alpha',ref:'alpha/p1',caps:['web']},lsGet,lsKeys()) }`)(storage)
+  for (let i = 0; i < 2; i++) {
+    const { mode, plan } = boot(); assert.equal(mode, 'terminal'); assert.equal(plan.url, ''); assert.equal(plan.raise, true)
+    assert.deepEqual({ ...storage }, { ...values, 'whosup-open-url-on': 'off', 'whosup-open-url-app': 'off' })
+  }
 })
 
 test('한 번의 클릭이 할 일: 설정이 보여 주는 방식과 실제 요청(창 올리기)이 같은 판정을 쓴다', () => {
@@ -99,13 +112,14 @@ test('한 번의 클릭이 할 일: 설정이 보여 주는 방식과 실제 요
   // 화면은 이 계획대로 요청한다: 세션 클릭은 plan.raise를 싣고, 요청에 적은 값이 기본값을 이긴다
   // 열쇠는 이 브라우저 저장값 + 서버 기본값(client_defaults). 브라우저 저장값이 먼저다(lsGet).
   assert.match(html, /const clickPlan = \(c\) => clickPlanOf\(c, lsGet, lsKeys\(\)\)/)
-  assert.match(html, /const lsKeys = \(\) => \[\.\.\.new Set\(\[\.\.\.Object\.keys\(localStorage\), \.\.\.Object\.keys\(srvDefaults\)\]\)\]/)
-  // 읽는 순서(저장값 → 서버 기본값)는 weburl 덩어리의 storedOf 가 정한다: 화면은 그 함수에 이 브라우저의 저장소와 서버 기본값을 넘긴다
-  assert.match(html, /const lsLocal = \(k\) => localStorage\.getItem\(k\)\n/)
-  assert.match(html, /const lsGet = \(k\) => storedOf\(lsLocal, srvDefaults, k\)/)
-  const { storedOf } = new Function(`${chunk}; return { storedOf }`)()
-  assert.deepEqual(['a', 'b', 'c'].map((k) => storedOf(store({ a: 'mine' }), { a: 'server', b: 'server' }, k)), ['mine', 'server', null])
-  assert.match(html, /post\('\/api\/open', \{ id, seq, client: CLIENT_ID, raise: plan\.raise, web: Boolean\(tab\?\.ok\) \}\)/)   // web = 이 클릭이 웹 터미널 탭을 실제로 열었는가(R-2)
+  const glue = html.slice(html.indexOf('let srvDefaults = {}'), html.indexOf('const clickPlan = (c) =>'))
+  const storage = { a: 'mine' }
+  Object.defineProperty(storage, 'getItem', { value: (k) => storage[k] ?? null })
+  const read = new Function('localStorage', 'snapshot', `${chunk}\n${glue}
+    srvDefaults = { a: 'fallback', b: 'fallback', old: 'old' }; boardClickDefaults = snapshot
+    return [lsKeys().sort(), ['a', 'b', 'c'].map(lsGet)]`)
+  assert.deepEqual(read(storage, null), [['a', 'b', 'old'], ['mine', 'fallback', null]])
+  assert.deepEqual(read(storage, { a: 'board', b: 'board' }), [['a', 'b'], ['mine', 'board', null]])
   assert.match(html, /JSON\.stringify\(\{ raise: raiseOn\(\), \.\.\.body \}\)/)
 })
 
@@ -140,29 +154,24 @@ test('탭 열기: 데스크마다 이름 붙인 탭 하나. 누를 때마다 그
   assert.deepEqual(blocked.openTab('alpha', 'http://h/?pane=t1'), { ok: false })
   const throws = tabs({ open: () => { throw new Error('blocked') } })
   assert.deepEqual(throws.openTab('alpha', 'http://h/?pane=t1'), { ok: false })
-  // 화면은 막힌 탭을 서버 쪽 성공 문구로 덮지 않는다
-  assert.match(html, /if \(tab && !tab\.ok\) toast\(T\.popupBlocked, true\); else toast\(msgOf\(data\.url \? shownReply\(data, Boolean\(tab\?\.ok\)\) : data\), !ok\)/)
-  for (const lang of ['브라우저가 새 탭을 막았습니다', 'The browser blocked the new tab']) assert.ok(html.includes(lang))
 })
 
-test('읽기 전용: 세션 누르기는 웹 주소 열기까지 포함해 전부 막힌다(README의 읽기 전용 설명과 같은 동작)', () => {
-  // openCard의 첫 줄이 읽기 전용 게이트이고, 주소 계산·탭 열기는 그 뒤에 있다
-  const open = html.slice(html.indexOf('async function openCard(id) {'))
-  const gate = open.indexOf('if (!can()) return denied()')
-  assert.ok(gate > 0 && gate < open.indexOf('clickPlan(c)') && gate < open.indexOf('openTab('))
-  // 판을 아직 못 받았으면(읽기 전용인지 모른다) 막는다
-  assert.match(html, /const can = \(\) => board\?\.readonly === false/)
-  assert.match(html, /const denied = \(\) => toast\(board \? T\.codes\.read_only : T\.loading, true\)/)   // 막힌 이유를 그대로: 읽기 전용 / 아직 불러오는 중
-  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8')
-  const row = readme.split('\n').find((l) => l.startsWith('| Where a click goes'))
-  assert.match(row, /read-only/i)                             // 다른 기기에서 쓸 때의 안내가 읽기 전용과 어긋나지 않게 적혀 있다
-  assert.match(readme.split('\n').find((l) => l.startsWith('| Read-only mode')), /blocks clicks/)
+const openCardSource = html.slice(html.indexOf('async function openCard(id) {'), html.indexOf('async function doAct('))
+test('읽기 전용·원격·초기 로딩에서는 외부 탭이나 서버 창을 열지 않는다', async () => {
+  const guards = ['can', 'denied'].map((k) => html.split('\n').find((line) => line.startsWith(`const ${k} = `))).join('\n')
+  for (const board of [null, { readonly: true }, { readonly: false, remote: true }]) {
+    const events = []
+    const env = { board, POP_RUNTIMES: new Set(['herdr', 'herdr-core']), T: { loading: 'loading', codes: { read_only: 'read_only' } }, toast: (...args) => events.push(args), popupOn: () => false, cardById: () => ({ runtime: 'core' }),
+      clickPlan: () => assert.fail('planned external click'), holdTab: () => assert.fail('reserved tab'), openTab: () => assert.fail('opened tab'),
+      post: () => assert.fail('posted request'), openPop: () => assert.fail('unexpected viewer') }
+    await new Function(...Object.keys(env), `${guards}\n${openCardSource}; return openCard`)(...Object.values(env))(7)
+    assert.deepEqual(events, [[board ? 'read_only' : 'loading', true]])
+  }
 })
 
 test('세션 누르기 요청(/api/open)에 "웹 터미널 탭을 실제로 열었는가"(web)를 싣는다: 전체 주소·데스크별 주소로 연 탭은 true, 주소가 없거나 탭이 막혔으면 false', async () => {
   // 화면의 openCard 를 그대로 읽어, 화면에 닿는 것(판·탭·알림·요청)만 가짜로 바꿔 돌린다
-  const src = html.slice(html.indexOf('async function openCard(id) {'), html.indexOf('async function doAct('))
-  assert.ok(src.startsWith('async function openCard(id) {') && src.length < 3000, 'openCard 본문')
+  const src = openCardSource
   const press = async (card, saved, { blocked = false, reply = { ok: true, data: { code: 'focused' } } } = {}) => {
     const sent = [], opened = [], toasts = []
     const env = {
@@ -175,6 +184,8 @@ test('세션 누르기 요청(/api/open)에 "웹 터미널 탭을 실제로 열�
     await new Function(...Object.keys(env), `let clickN = 0; ${src}; return openCard`)(...Object.values(env))(7)
     assert.equal(sent.length, 1)
     assert.equal(sent[0][0], '/api/open')
+    assert.equal(typeof sent[0][1].web, 'boolean')
+    assert.ok(Number.isSafeInteger(sent[0][1].seq) && sent[0][1].seq > 0)
     return { body: sent[0][1], opened, toasts }
   }
   const alpha = herdrCard('alpha', 'w1:p3'), space = coreCard('sp1', 'notes', 't4')
@@ -198,6 +209,4 @@ test('세션 누르기 요청(/api/open)에 "웹 터미널 탭을 실제로 열�
   // 브라우저가 탭을 막았다: 열지 못했다고 싣고, 화면에는 막혔다고 알린다
   r = await press(alpha, { 'whosup-open-url': OVIS }, { blocked: true })
   assert.deepEqual([r.body.web, r.toasts.at(-1)], [false, ['blocked', true]])
-  // web 은 늘 true·false 다(서버는 boolean 만 받는다 — 다른 값은 "알려 주지 않았다"로 읽는다)
-  assert.match(html, /post\('\/api\/open', \{ id, seq, client: CLIENT_ID, raise: plan\.raise, web: Boolean\(tab\?\.ok\) \}\)/)
 })

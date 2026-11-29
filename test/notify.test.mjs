@@ -1,7 +1,7 @@
 // 서버 쪽 macOS 알림: #7 끊긴 동안 재알림 정지, I-7 끊김 에피소드당 한 통, #16 동시 2건 이상이면 한 통.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { openDb } from '../src/db.mjs'
+import { openDb, setMeta } from '../src/db.mjs'
 import { collectOnce } from '../src/collector.mjs'
 import { setSettings } from '../src/settings.mjs'
 import { notifyPass } from '../src/notify.mjs'
@@ -19,7 +19,8 @@ const tick = (db, r, min) => { try { collectOnce(db, r, { now: at(min) }) } catc
 function setup(panes) {
   const db = openDb(':memory:')
   const r = rt(panes)
-  setSettings(db, { os_notify: 1, stale_collect_sec: 120 })
+  setSettings(db, { os_notify: 1 })
+  setMeta(db, 'setting.stale_collect_sec', 120)
   tick(db, r, 0)
   notifyPass(db, { now: at(0), prime: true, send: () => {} })
   return { db, r }
@@ -42,7 +43,8 @@ test('#7·I-7: herdr를 못 읽는 동안 재알림은 멈추고, 끊김은 에�
 test('#16: 같은 패스에 보낼 세션이 둘 이상이면 한 통으로 묶고, 각 세션의 횟수는 따로 센다', () => {
   const db = openDb(':memory:')
   const r = rt([pane('main/w1:p1', 'blocked')])
-  setSettings(db, { os_notify: 1, stale_collect_sec: 120 })
+  setSettings(db, { os_notify: 1 })
+  setMeta(db, 'setting.stale_collect_sec', 120)
   tick(db, r, 0)
   notifyPass(db, { now: at(0), prime: true, send: () => {} })
   r.state.panes = [pane('main/w1:p1', 'blocked'), pane('main/w1:p2', 'done'), pane('main/w1:p3', 'blocked')]

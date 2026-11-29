@@ -5,6 +5,7 @@ import { appToOpen, isOffApp, openerFor, openerForArgv, terminalHostsFor, termin
 import { openDb } from '../src/db.mjs'
 import { frontAppChoice, getSettings, setAutoValues, setSettings, settingSources } from '../src/settings.mjs'
 import { _setPlatform } from '../src/platform.mjs'
+import * as runtime from '../src/runtime/herdr.mjs'
 
 const PS = `
   100     1 /Applications/Ghostty.app/Contents/MacOS/ghostty
@@ -21,6 +22,35 @@ const PS = `
   500     1 /Applications/iTerm.app/Contents/MacOS/iTerm2
   501   500 /opt/homebrew/bin/herdr --session air
 `
+
+test('Mac: 끔·미설치·실행 실패·새 창·중복 요청을 실제 실행 결과로 구분한다', async () => {
+  _setPlatform('darwin')
+  let installed = false, acceptsOpen = false
+  const calls = []
+  runtime._setMacOps({ run: async (file, args) => {
+    calls.push(file)
+    if (file === '/bin/ps') return ''
+    if (file === '/usr/bin/osascript') return installed ? '/Applications/Ghostty.app' : ''
+    assert.equal(file, '/usr/bin/open')
+    assert.ok(args.includes('Ghostty'))
+    if (!acceptsOpen) throw new Error('launch denied')
+    return ''
+  } })
+  try {
+    runtime.setFrontApp('off')
+    assert.equal(await runtime.activateTerminal('v8-test'), 'off')
+    assert.equal(await runtime.openWindowRunning(['hc'], 'v8-core-test'), 'off')
+    assert.deepEqual(calls, [])
+    runtime.setFrontApp('Ghostty')
+    assert.equal(await runtime.activateTerminal('v8-test'), 'not_installed')
+    installed = true
+    assert.equal(await runtime.activateTerminal('v8-test'), 'failed')
+    acceptsOpen = true
+    assert.equal(await runtime.activateTerminal('v8-test'), 'opened')
+    assert.equal(await runtime.activateTerminal('v8-test'), 'pending')
+    assert.equal(calls.filter((c) => c === '/usr/bin/open').length, 3)
+  } finally { runtime._setMacOps(null); _setPlatform(null); runtime.setFrontApp('') }
+})
 
 test('jump: 데스크를 붙든 터미널 인스턴스만 고른다(서버·다른 데스크 제외)', () => {
   assert.deepEqual(terminalPidsFor(PS, 'main', 'Ghostty'), [100])

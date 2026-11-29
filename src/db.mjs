@@ -54,11 +54,15 @@ const ADDED_COLUMNS = [
   ['unreachable', 'INTEGER NOT NULL DEFAULT 0'],
   ['last_alert_at', 'TEXT'],
   ['alert_count', 'INTEGER NOT NULL DEFAULT 0'],
+  ['idle_since', 'TEXT'],
+  ['skip_next_until', 'TEXT'],
 ]
 
 function migrate(db) {
   const have = new Set(db.prepare('PRAGMA table_info(session)').all().map((c) => c.name))
   for (const [name, type] of ADDED_COLUMNS) if (!have.has(name)) db.exec(`ALTER TABLE session ADD COLUMN ${name} ${type}`)
+  // Older collectors only recorded the last observation, not when this idle stretch began.
+  if (!have.has('idle_since')) db.exec("UPDATE session SET idle_since = updated_at WHERE status = 'idle'")
 }
 
 export const getMeta = (db, key) => db.prepare('SELECT value FROM meta WHERE key = ?').get(key)?.value ?? null

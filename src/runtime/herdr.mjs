@@ -5,7 +5,7 @@ import { createConnection } from 'node:net'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { homedir } from 'node:os'
-import { commandFor, connectTarget, isWindows, platform, psQuote } from '../platform.mjs'
+import { commandFor, connectTarget, isWindows, platform, psQuote, which } from '../platform.mjs'
 import { STATE_DIR } from '../db.mjs'
 import { herdrDirs } from '../paths.mjs'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -382,21 +382,23 @@ export async function detectTerminal() {
   return { supported: true, platform: 'darwin', front_app: terminalHostsFor(text, null, '')[0]?.app ?? null, default_app: DEFAULT_TERMINAL }
 }
 
-// ── 윈도우의 창 올리기 설정 ── 설정·FRONT_APP 값은 윈도우에서 명령줄에 들어가지 않고 두 가지만 정한다: 켬/끔, 새 창을 무엇으로 열지.
-// 기본값은 켬(값이 비어 있으면 PowerShell 창). 이유: macOS는 아무것도 설정하지 않아도 세션을 누르면 터미널이 올라온다. 윈도우만
-// 숨은 환경변수로 켜야 하던 것(REPORT 3번)을 같은 기본으로 맞추고, 끄고 싶으면 설정의 '끔'(값 off)으로 끈다.
-// 바탕화면 세션이 아닌 곳(SSH·서비스, 세션 0)에서는 창이 보이지 않으니 doctor가 경고한다.
-// 선택지 [이름, 저장할 값]. ''은 '자동'(자동 감지가 고른 터미널, 없으면 PowerShell) — 화면은 이 이름을 '자동'으로 바꿔 보여 준다.
-// PowerShell은 빈 값이 아니라 'PowerShell'로 저장한다: 빈 값이면 '자동'과 같아져, 자동 값이 Windows Terminal일 때
-// PowerShell을 골라도 다시 Windows Terminal로 돌아갔다(2회차 LOOP 회차 1 후보). winTerminal('PowerShell')은 'powershell'이다.
-export const WIN_DEFAULT_LABEL = 'PowerShell'
-export const WIN_CHOICES = [['auto', ''], ['PowerShell', 'PowerShell'], ['Windows Terminal', 'Windows Terminal'], ['off', 'off']]
+// 창 호스트와 그 안에서 도는 셸은 별개다. 예전 PowerShell 프리셋은 OS 기본 호스트로 읽는다.
+export const WIN_DEFAULT_LABEL = 'Windows default terminal'
+export const WIN_CHOICES = [['auto', ''], ['Windows Terminal', 'Windows Terminal'], [WIN_DEFAULT_LABEL, 'default'], ['off', 'off']]
 export function winTerminal(conf) {
   const v = String(conf ?? '').trim()
-  if (/^(off|none|no|0|false|disabled?|끔)$/i.test(v)) return null
-  if (/windows\s*terminal|(^|[\\/\s])wt(\.exe)?$/i.test(v)) return 'wt'
-  if (/pwsh/i.test(v)) return 'pwsh'
-  return 'powershell'
+  if (isOffApp(v)) return null
+  if (/^windows\s*terminal(?: \(preview\))?$|(^|[\\/])wt(\.exe)?$/i.test(v)) return 'wt'
+  if (!v || v.toLowerCase() === 'auto') return which('wt.exe', process.env, true) ? 'wt' : 'default'
+  if (/^(?:default|windows default terminal|on|true|yes|1)$/i.test(v) || /(^|[\\/])(powershell|pwsh)(\.exe)?$/i.test(v)) return 'default'
+  return 'unknown'
+}
+const unknownWinTerminal = () => which(effectiveApp(), process.env, true) ? 'failed' : 'not_installed'
+let shellChoice
+export const setWinShell = (choice) => { shellChoice = choice }
+export function winShell(choice = shellChoice || process.env.WHOSUP_WIN_SHELL, env = process.env) {
+  if (choice === 'powershell' || choice === 'pwsh') return choice
+  return which('pwsh.exe', env, true) ? 'pwsh' : 'powershell'
 }
 // 새 창에서 herdr 클라이언트를 붙이는 PowerShell 명령. 실행 파일 경로는 작은따옴표 문자열로 감싼다 — 경로에 ' 가 있으면 '' 로
 // 겹쳐 깨지지 않게 한다(REPORT 18번: "& '$bin'"은 ' 가 든 경로에서 깨졌다).
@@ -405,10 +407,11 @@ export const winAttachCommand = (herdrBin, session) => ['&', psQuote(herdrBin), 
 // 아무 명령이나(argv, 덧붙일 환경변수) 새 창에서 돌리는 PowerShell 명령. 환경변수는 $env:로 그 창 안에서 넣는다 —
 // Windows Terminal의 새 탭은 부르는 쪽의 환경을 물려받는다는 보장이 없어서다.
 export const winRunCommand = (argv, env = {}) => [...Object.entries(env).map(([k, v]) => `$env:${k}=${psQuote(v)}`), ['&', ...argv.map(psQuote)].join(' ')].join('; ')
-// 새 콘솔 창을 여는 실행 방법. wt.exe는 명령줄의 ; 를 탭 구분으로 읽으므로 \; 로 바꿔 넘긴다.
-export function winOpener(term, command) {
-  if (term === 'wt') return { file: 'wt.exe', args: ['powershell.exe', '-NoProfile', '-Command', command.replace(/;/g, '\\;')] }
-  return { file: term === 'pwsh' ? 'pwsh.exe' : 'powershell.exe', args: ['-NoProfile', '-Command', command] }
+// 같은 실행 인자를 두 창 열기 경로에서 쓴다. EncodedCommand라서 WT 구분자(;)나 경로 안의 공백도 명령을 가르지 않는다.
+export function winOpener(term, command, shell = winShell()) {
+  const file = `${shell}.exe`
+  const args = ['-NoProfile', '-EncodedCommand', psEncoded(command)]
+  return term === 'wt' ? { file: 'wt.exe', args: ['-w', 'new', file, ...args] } : { file, args }
 }
 
 // One AppleScript (System Events, needs Accessibility) does pick + un-minimize + raise + frontmost in a single
@@ -422,8 +425,7 @@ const ACTIVATE_PID_JS = `ObjC.import('AppKit')
 function run(argv) {
   const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(argv[0]))
   if (!app || app.isNil()) return 'none'
-  app.activateWithOptions($.NSApplicationActivateAllWindows)
-  return 'ok'
+  return app.activateWithOptions($.NSApplicationActivateAllWindows) ? 'ok' : 'err'
 }`
 const RAISE_AS = `on run argv
   tell application "System Events"
@@ -665,8 +667,10 @@ function run() {
           const pid = pick(list.split(',').map(Number).filter((n) => n > 0))
           const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid)
           if (app && !app.isNil()) {
-            app.activateWithOptions($.NSApplicationActivateAllWindows); out = 'ok:' + pid + extra
-            try { out += stateOf(pid, app) } catch (e) {}
+            if (app.activateWithOptions($.NSApplicationActivateAllWindows)) {
+              out = 'ok:' + pid + extra
+              try { out += stateOf(pid, app) } catch (e) {}
+            } else { out = 'err' }
           }
         }
       } catch (e) { out = 'err' }
@@ -675,7 +679,6 @@ function run() {
   }
 }`
 const WIN_HELPER_PS = `$ErrorActionPreference = 'Stop'
-$bin = $env:WHOSUP_HERDR_BIN
 Add-Type @"
 using System; using System.Text; using System.Threading; using System.Runtime.InteropServices;
 public static class WhosupWin {
@@ -770,9 +773,21 @@ public static class WhosupWin {
 $win = @{}   # 세션 → 창 핸들. 창이 살아 있으면 프로세스 트리를 다시 뒤지지 않는다(CIM 조회 ~300ms 절약).
 [Console]::Out.WriteLine('ready'); [Console]::Out.Flush()
 function Lay($h) { if ($split -gt 0 -and $board -ne [IntPtr]::Zero -and $board -ne $h) { [WhosupWin]::Layout($board, $h, $split); [void][WhosupWin]::Raise($h) } }
+function Open-Terminal($file, $shell, $arguments) {
+  if (-not (Get-Command -CommandType Application -Name $file -ErrorAction SilentlyContinue) -or -not (Get-Command -CommandType Application -Name $shell -ErrorAction SilentlyContinue)) { return 'not_installed' }
+  try {
+    $child = Start-Process -FilePath $file -ArgumentList $arguments -PassThru
+    if ($child.HasExited -and $child.ExitCode -ne 0) { return 'failed' }
+    return 'opened'
+  } catch { return ('fail:' + $_.Exception.Message) }
+}
 while ($null -ne ($line = [Console]::In.ReadLine())) {
   $res = 'fail:none'
-  # 한 줄 = 세션|나눠쓰기%|새창금지(1=방금 열었음)|터미널(powershell·pwsh·wt)|새 창 명령  또는  !app|앱이름|나눠쓰기%
+  # 한 줄 = 세션|나눠쓰기%|새창금지|창 실행 파일|셸|인자. 인자 안 명령은 UTF-16LE base64.
+  if ($line.StartsWith('!open|')) {
+    $null, $file, $shell, $arguments = $line.Split('|', 4)
+    [Console]::Out.WriteLine((Open-Terminal $file $shell $arguments)); [Console]::Out.Flush(); continue
+  }
   if ($line.StartsWith('!app|')) {
     $null, $name, $split = $line.Split('|', 3); $split = [int]$split; $board = if ($split -gt 0) { [WhosupWin]::BoardWindow() } else { [IntPtr]::Zero }
     $res = 'fail:none'
@@ -787,7 +802,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     } catch { $res = 'fail:' + $_.Exception.Message }
     [Console]::Out.WriteLine($res); [Console]::Out.Flush(); continue
   }
-  $ses, $split, $noopen, $term, $cmd = $line.Split('|', 5); $split = [int]$split
+  $ses, $split, $noopen, $file, $shell, $arguments = $line.Split('|', 6); $split = [int]$split
   $board = if ($split -gt 0) { [WhosupWin]::BoardWindow() } else { [IntPtr]::Zero }
   try {
     # 캐시는 창이 하나뿐일 때만, 그리고 그 창의 herdr 클라이언트가 살아 있을 때만 쓴다 — 클라이언트가 끝나 빈 PowerShell 창만 남은 경우를
@@ -826,22 +841,16 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       }
       if ($done) { break }
     }
-    if (-not $done -and $noopen -eq '1') { $res = 'opened:waiting' }   # 방금(20초 안에) 연 창이 아직 뜨는 중: 또 열지 않는다(REPORT 7번)
-    elseif (-not $done) {
-      if (-not $cmd) { $cmd = "& '" + ($bin -replace "'", "''") + "' $want" }
-      # -NoExit 없이: herdr 클라이언트가 끝나면(데스크 끄기) 창도 닫힌다
-      if ($term -eq 'wt') { Start-Process -FilePath 'wt.exe' -ArgumentList @('powershell.exe', '-NoProfile', '-Command', ($cmd -replace ';', '\\;')) | Out-Null }
-      else { Start-Process -FilePath $(if ($term -eq 'pwsh') { 'pwsh.exe' } else { 'powershell.exe' }) -ArgumentList @('-NoProfile', '-Command', $cmd) | Out-Null }
-      $res = 'opened'
-    }
+    if (-not $done -and $noopen -eq '1') { $res = 'pending' }
+    elseif (-not $done) { $res = Open-Terminal $file $shell $arguments }
   } catch { $res = 'fail:' + $_.Exception.Message }
   [Console]::Out.WriteLine($res); [Console]::Out.Flush()
 }`
 class Helper {
-  // ordered(맥 도우미만 켠다): 도우미는 받은 줄마다 차례대로 한 줄씩 답한다. 시간 초과된 요청의 자리를 줄에서 빼 버리면 늦게 온 그
+  // ordered: 도우미는 받은 줄마다 차례대로 한 줄씩 답한다. 시간 초과된 요청의 자리를 줄에서 빼 버리면 늦게 온 그
   // 응답이 다음 요청에게 간다 — 다른 터미널의 창 상태·권한 값으로 판정하게 된다(Codex 리뷰 2). 그래서 자리를 빼지 않고 "버리는
   // 자리"로 남겨, 늦은 응답은 제자리에서 버린다. 이번 요청을 기다리는 동안 그런 늦은 응답이 실제로 왔고 그 뒤에 선 탓에 제 응답을
-  // 못 받았으면 'timeout' 대신 'late' 로 답한다(부르는 쪽이 한 번 더 물어본 뒤 판단한다). 꺼져 있으면(윈도우 도우미) 예전 그대로다.
+  // 못 받았으면 'timeout' 대신 'late' 로 답한다. 두 운영체제 모두 창 상태·성공 여부를 자기 요청의 답으로만 판정한다.
   /**
    * @param {string} name @param {string} file @param {string[]} args @param {NodeJS.ProcessEnv | null} env
    * @param {{ ordered?: boolean }} [opts]
@@ -897,7 +906,20 @@ export const _helperFor = (file, args, opts) => new Helper('test', file, args, u
 let winHelper = null
 // 시험이 가짜 도우미를 넣는다(실제 PowerShell을 띄우지 않고 보내는 줄만 본다).
 export const _setWinHelper = (h) => { winHelper = h }
-const winHelperFor = () => (winHelper ||= new Helper('win', 'powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', psEncoded(WIN_HELPER_PS)], { WHOSUP_HERDR_BIN: bin() }))
+const winHelperFor = () => (winHelper ||= new Helper('win', 'powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', psEncoded(WIN_HELPER_PS)], undefined, { ordered: true }))
+const winLaunchFields = (term, command) => {
+  const shell = winShell()
+  const how = winOpener(term, command, shell)
+  return [how.file, `${shell}.exe`, how.args.join(' ')]
+}
+async function winResult(fields) {
+  const reply = await winHelperFor().send(fields.join('|'), 8000)
+  if (reply.startsWith('raised:')) return 'raised'
+  if (['opened', 'pending', 'not_installed'].includes(reply)) return reply
+  if (reply === 'fail:none' && fields[0] === '!app') return 'none'
+  console.error(`whosup: windows window operation: ${reply.slice(0, 200)}`)
+  return 'failed'
+}
 // whosup 시작 때 도우미를 미리 띄운다. 맥은 항상(터미널 앱을 자동으로 찾는다), 윈도우는 창 올리기가 켜져 있을 때(기본 켬). 끝날 때 stopHelpers().
 export function startHelpers() {
   if (platform() === 'darwin') macHelper.start()
@@ -1071,7 +1093,7 @@ async function raisePids(pids, app, split, label) {
   const chosen = Number(m[1]) || pids[0]
   // 마지막 클릭만 이긴다(Codex 리뷰 1): 이 클릭이 도우미의 답을 기다리는 사이에 더 새 클릭이 왔으면 여기서 물러난다. 이어서 하면
   // 더 새 클릭이 올린 창 위로 이 클릭의 창을 다시 올리고(정밀 올리기·앱 단위 올리기·화면 나눠 쓰기), 그 클릭이 올린 경고를 지우거나 덮는다.
-  if (!latest()) { if (got === 'none') psText(true).catch(() => {}); return }
+  if (!latest()) { if (got === 'none') psText(true).catch(() => {}); return 'superseded' }
   noteAsk(state)   // 앞선 클릭에서 뜬 권한 창의 답을 그 뒤에 골랐으면 여기서 안다(창이 보여 아무것도 부르지 않는 클릭이어도)
   // 더 새 클릭에 밀린 뒤에 끝난 정밀 올리기(그 클릭이 끊었거나, 끝나 보니 더 새 클릭이 있다): 경고·앱 올리기는 더 새 클릭의 몫이라
   // 아무것도 바꾸지 않는다. 이 서버가 띄운 권한 창의 답을 아직 기다리는 중이면 그 답만 도우미로 읽게 넘긴다 — 끝난 호출이 들은 옛 값이
@@ -1083,8 +1105,10 @@ async function raisePids(pids, app, split, label) {
       .then((r) => { if (process.env.WHOSUP_DEBUG_RAISE) console.error(`whosup: split ${r}`) })
       .catch((err) => console.error(`whosup: split layout failed: ${String(err.message || err).slice(0, 200)}`))
   }
+  let confirmed = Boolean(m[1])
+  let fallback = Promise.resolve()
   if (got === 'none') psText(true).catch(() => {})   // 그 창이 닫혔으면 다음 클릭을 위해 목록을 새로 읽는다
-  else if (!String(got).startsWith('ok')) run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', ACTIVATE_PID_JS, String(chosen)], { timeout: 3000 }).catch(() => {})
+  else if (!confirmed) fallback = run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', ACTIVATE_PID_JS, String(chosen)], { timeout: 3000 }).then((r) => { if (r === 'ok') confirmed = true }).catch(() => {})
   // System Events 정밀 올리기(최소화 해제·그 창 올리기). 권한이 없는 사람에게는 이 호출이 macOS 권한 창을 띄운다.
   // 고른 인스턴스만 넘긴다 — 여러 개를 넘기면 RAISE_AS가 '최소화 안 된 첫 창'을 골라 최소화한 큰 창을 건너뛴다.
   const precise = () => {
@@ -1092,6 +1116,7 @@ async function raisePids(pids, app, split, label) {
     return run('/usr/bin/osascript', ['-e', RAISE_AS, String(chosen)], { track: true, timeout: 4000 })
       .then((got) => {
         if (!latest()) return behind()
+        if (Number(got) === chosen) confirmed = true
         askPending = 0; setWarn(null); if (process.env.WHOSUP_DEBUG_RAISE) console.error(`whosup: raise ${label} want=${pids.join(',')} got=${got}`)
       })
       .catch((err) => {
@@ -1111,11 +1136,16 @@ async function raisePids(pids, app, split, label) {
   // F4: 권한을 다 가진 사람·화면 나눠 쓰기·권한 값을 모를 때는 예전처럼 매번 부른다. 권한이 없는 사람은 필요해진 순간에만.
   const plan = raisePlan(state, split)
   if (process.env.WHOSUP_DEBUG_RAISE) console.error(`whosup: raise ${label} helper=${String(got).slice(0, 300)} plan=${plan}`)
-  if (plan === 'precise') { raiseDone = precise(); return }
+  if (plan === 'precise') {
+    raiseDone = precise()
+    if (!confirmed) await Promise.all([fallback, raiseDone])
+    return !latest() ? 'superseded' : confirmed ? 'raised' : 'failed'
+  }
   // 도우미가 그 권한이 생겼다고 알려 주면 경고를 지운다(정밀 올리기를 부르지 않는 길이라 성공으로 지워질 일이 없다).
   if ((raiseWarn === 'mac_automation' && state.ae === 0) || (raiseWarn === 'mac_accessibility' && state.ax)) setWarn(null)
-  if (plan === 'skip') { raiseDone = Promise.resolve(); return }   // 창이 화면에 보인다: pid 로 앞으로 올린 것으로 끝났다
+  if (plan === 'skip') { raiseDone = Promise.resolve(); return 'raised' }   // 창이 화면에 보인다: pid 로 앞으로 올린 것으로 끝났다
   raiseDone = reopenThenRaise(mine, helper, chosen, state, precise, pids.filter((p) => p !== chosen)).catch(() => {})
+  return 'raised'
 }
 // 화면에 보이는 창이 없다(최소화·숨김). 권한이 필요 없는 "다시 열기"(앱을 한 번 더 여는 것 — 맥북에어 실측: 최소화한 창이 펼쳐진다)를
 // 먼저 해 보고 창 목록을 다시 읽는다. 그 앱이 한 벌만 떠 있을 때만 한다 — 여러 벌이면 어느 벌에 갈지 모른다.
@@ -1154,16 +1184,32 @@ async function reopenThenRaise(mine, helper, pid, first, precise, others = []) {
 // 새 창 띄우기. 창이 막 열리는 중이면 또 열지 않는다 — 클릭마다 인스턴스가 쌓였다(2026-11-08 pro QA). 터미널 앱이 처음 뜰 때는
 // 창이 나오기까지 10초를 넘기기도 해서(2026-11-10 실측: Ghostty 첫 실행 16초 이상) 20초 동안 기다린다.
 // 앱별로 따로 센다 — 방금 다른 앱으로 창을 열었더라도, 설정에서 앱을 바꾼 뒤의 클릭은 새 앱으로 연다.
-function launch(app, what, how) {
-  if (!how) return false
+async function launchOnce(app, what, open) {
   const key = `${app}\n${what}`
-  if (Date.now() - (openedAt.get(key) || 0) < OPEN_WAIT_MS) return true
+  if (Date.now() - (openedAt.get(key) || 0) < OPEN_WAIT_MS) return 'pending'
   openedAt.set(key, Date.now())
-  if (how.script) { mkdirSync(dirname(how.script), { recursive: true }); writeFileSync(how.script, how.body); chmodSync(how.script, 0o755) }
-  const opener = spawn(how.file, how.args, { detached: true, stdio: 'ignore' })
-  opener.once('error', (err) => console.error(`whosup: could not open a terminal window: ${String(err.message || err).slice(0, 200)}`))
-  opener.unref()
-  return true
+  try {
+    const result = await open()
+    if (result !== 'opened') openedAt.delete(key)
+    return result
+  } catch (err) {
+    openedAt.delete(key)
+    console.error(`whosup: terminal open: ${String(err.message || err).slice(0, 200)}`)
+    return 'failed'
+  }
+}
+const MAC_APP_LOOKUP = `ObjC.import('AppKit'); function run(argv) { return ObjC.unwrap($.NSWorkspace.sharedWorkspace.fullPathForApplication(argv[0])) || '' }`
+async function launchMac(app, what, how) {
+  return launchOnce(app, what, async () => {
+    if (how) {
+      if (how.script) { mkdirSync(dirname(how.script), { recursive: true }); writeFileSync(how.script, how.body); chmodSync(how.script, 0o755) }
+      try { await run(how.file, how.args); return 'opened' } catch (err) {
+        console.error(`whosup: could not open ${app}: ${String(err.message || err).slice(0, 200)}`)
+      }
+    }
+    // 새 세션을 열 방법이 없는 앱과 설치조차 되지 않은 앱을 구별한다. 이 조회는 앱을 켜지 않는다.
+    return (await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', MAC_APP_LOOKUP, app])) ? 'failed' : 'not_installed'
+  })
 }
 // 다른 런타임(herdr-core)이 쓰는 두 가지: 이름으로 앱을 앞으로 올리기, 터미널 창을 새로 열어 명령 돌리기. macOS 밖에서는 'off'.
 const APP_PIDS = (psText, appName) => psText.split('\n').map((l) => l.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter(Boolean)
@@ -1174,25 +1220,29 @@ export async function raiseApp(appName, split = 0, { launch = true } = {}) {
   const safe = String(appName).replace(/[^A-Za-z0-9 ._-]/g, '')
   if (isWindows()) {
     if (!winTerminal(effectiveApp()) || !safe) return 'off'
-    winHelperFor().send(`!app|${safe}|${split || 0}`, 8000).then((got) => { if (!/^raised/.test(got)) console.error(`whosup: windows app raise: ${String(got).slice(0, 200)}`) })
-    return 'raised'
+    return winResult(['!app', safe, split || 0])
   }
   if (platform() !== 'darwin' || isOffApp(effectiveApp())) return 'off'
   let failed = false
   try {
     let pids = APP_PIDS(await psText(), safe)
     if (!pids.length) pids = APP_PIDS(await psText(true), safe)
-    if (pids.length) { await raisePids(pids, safe, split, safe); return 'raised' }
+    if (pids.length) return await raisePids(pids, safe, split, safe)
   } catch (err) { failed = true; console.error(`whosup: app raise failed: ${String(err.message || err).slice(0, 200)}`) }
   if (!launch) return failed ? 'failed' : 'none'
-  run('/usr/bin/osascript', ['-e', `tell application "${safe}" to activate`]).catch(() => {})
-  return 'app'
+  try { await run('/usr/bin/open', ['-a', safe]); return 'app' } catch { return 'failed' }
 }
-// 그 이름의 앱이 지금 떠 있는가: true | false. 프로세스 목록에서 앱을 가려낼 길이 없는 곳(macOS 밖)에서는 null(모름).
+// 그 이름의 앱이 지금 떠 있는가: true | false. 프로세스 목록을 읽을 수 없으면 null(모름).
 // 꺼져 있는 앱을 "올리기"가 켜 버리지 않게, 올리기 전에 먼저 묻는다(herdr-core 런타임의 앱 창 올리기).
 export async function appRunning(appName) {
   const safe = String(appName).replace(/[^A-Za-z0-9 ._-]/g, '')
-  if (platform() !== 'darwin' || !safe) return null
+  if (!safe) return null
+  if (isWindows()) {
+    // 터미널 CLI(herdr.exe)와 이름이 같을 수 있다. 사용자 창을 가진 프로세스만 앱으로 센다.
+    const script = `if (Get-Process -Name ${psQuote(safe)} -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero }) { '1' } else { '0' }`
+    try { return (await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', psEncoded(script)])) === '1' } catch { return null }
+  }
+  if (platform() !== 'darwin') return null
   try { return APP_PIDS(await psText(true), safe).length > 0 } catch { return null }
 }
 // env: 새 창에 넣을 환경변수. macOS는 argv 앞에 /usr/bin/env K=V로, 윈도우는 PowerShell $env:로 넣는다.
@@ -1200,35 +1250,33 @@ export async function openWindowRunning(argv, key, env = {}) {
   if (isWindows()) {
     const term = winTerminal(effectiveApp())
     if (!term) return 'off'
-    return launch(term, key, winOpener(term, winRunCommand(argv, env))) ? 'opened' : 'off'
+    if (term === 'unknown') return unknownWinTerminal()
+    return launchOnce(`${term}/${winShell()}`, key, () => winResult(['!open', ...winLaunchFields(term, winRunCommand(argv, env))]))
   }
   if (platform() !== 'darwin' || isOffApp(effectiveApp())) return 'off'
   if (Object.keys(env).length) argv = ['/usr/bin/env', ...Object.entries(env).map(([k, v]) => `${k}=${v}`), ...argv]
   let text = ''
   try { text = await psText() } catch {}
   const app = appToOpen(configuredApp(), text, appAuto)
-  return launch(app, key, openerForArgv(app, argv, key)) ? 'opened' : 'off'
+  return launchMac(app, key, openerForArgv(app, argv, key))
 }
-// Returns 'raised' (raise started in the background) | 'opened' | 'app' | 'off'. Never blocks the event loop;
-// the window comes up ~0.1–0.3s after the response.
+// 기존 창을 올렸는지, 새 창 열기가 접수됐는지, 아무것도 하지 못했는지 실제 실행 결과를 반환한다.
 export async function activateTerminal(session, split = 0) {
   const conf = configuredApp()
   if (isWindows()) {
     const term = winTerminal(effectiveApp())
     if (!term) return 'off'
+    if (term === 'unknown') return unknownWinTerminal()
     // 도우미 한 줄은 | 로 가르고 세션 이름이 PowerShell 명령에 들어간다 — herdr 세션 이름 규칙에 맞지 않으면 창을 건드리지 않는다.
     if (!validSessionName(session)) return 'off'
     // 새 창 중복 방지(macOS launch()와 같은 20초): 방금 새 창을 열었으면 도우미에 '열지는 말고 찾으면 올려라'로 보낸다.
     // 찾아서 올렸다는 답이 오면 표시를 지운다(창이 이미 있었으니 다음에 없어지면 바로 열어도 된다).
-    const key = `${term}\n${session}`
+    const key = `${term}/${winShell()}\n${session}`
     const noOpen = Date.now() - (winOpenedAt.get(key) || 0) < OPEN_WAIT_MS
     if (!noOpen) winOpenedAt.set(key, Date.now())
-    // 상주 도우미에 한 줄. 응답은 기다리지 않는다(도우미가 결과를 돌려주면 로그만).
-    winHelperFor().send([session, split || 0, noOpen ? 1 : 0, term, winAttachCommand(bin(), session)].join('|'), 8000).then((got) => {
-      if (!noOpen && /^raised/.test(got) && winOpenedAt.get(key)) winOpenedAt.delete(key)
-      if (!/^(raised|opened)/.test(got)) console.error(`whosup: windows terminal raise: ${String(got).slice(0, 200)}`)
-    })
-    return 'raised'
+    const result = await winResult([session, split || 0, noOpen ? 1 : 0, ...winLaunchFields(term, winAttachCommand(bin(), session))])
+    if (result !== 'opened' && result !== 'pending') winOpenedAt.delete(key)
+    return result
   }
   if (platform() !== 'darwin' || isOffApp(effectiveApp())) return 'off'
   let app = conf
@@ -1239,16 +1287,13 @@ export async function activateTerminal(session, split = 0) {
     const pids = hosts.map((h) => h.pid)
     if (pids.length) {
       app = conf || hosts[0].app
-      await raisePids(pids, app, split, session)
-      return 'raised'
+      return await raisePids(pids, app, split, session)
     }
     // No window shows this herdr session: open one attached to it (the herdr session keeps running either way).
     app = appToOpen(conf, text, appAuto)
-    if (launch(app, session, openerFor(app, session))) return 'opened'
+    return launchMac(app, session, openerFor(app, session))
   } catch (err) { console.error(`whosup: terminal raise failed: ${String(err.message || err).slice(0, 200)}`) }
-  if (!app) return 'off'
-  run('/usr/bin/osascript', ['-e', `tell application "${app.replace(/"/g, '')}" to activate`]).catch(() => {})
-  return 'app'
+  return 'failed'
 }
 
 export const agentCommand = () => process.env.AGENT_CMD || 'claude'

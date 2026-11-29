@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs'
 import { openDb } from '../src/db.mjs'
 import { setAutoValues, getSettings } from '../src/settings.mjs'
 import { createBoardServer } from '../src/board/server.mjs'
+import { settingsPanel } from '../test-support/settings-panel.mjs'
 
 const html = readFileSync(new URL('../src/board/index.html', import.meta.url), 'utf8')
 const I18N = new Function(`${html.match(/const I18N = \{[\s\S]*?\n\}\n/)[0]}; return I18N`)()
@@ -55,7 +56,7 @@ test('감지한 환경 요약: OS·터미널 앱·herdr 데스크·Herdr 앱·ov
   assert.match(full['herdr 데스크'], /2개 \(main, side\)/)
   assert.match(full['Herdr 앱'], /있음 · 코어 실행 중/)
   assert.equal(full.ovis, '7318 ↔ side, 7317 ↔ 데스크 확인 필요')
-  assert.equal(full['실행 위치'], '이 컴퓨터의 데스크톱')
+  assert.equal(full['실행 위치'], '보드 컴퓨터의 데스크톱')
   const part = Object.fromEntries(envSummaryParts({ os: 'win32', desktop: null, terminal: 'off', herdr: null, herdr_core: null, herdr_app: null, ovis: [] }, T))
   assert.equal(part.OS, 'Windows')
   assert.equal(part['터미널 앱'], '끔')
@@ -95,7 +96,7 @@ test('감지한 환경 요약(첫 실행 안내): 세션을 띄울 곳을 하나
   }
   // 배선: 첫 실행 안내만 firstRun 으로 그린다(설정·읽기 전용 설정은 다 싣는다)
   assert.match(html, /\$\{envSummaryHtml\(v, false, true\)\}/)
-  assert.match(html, /envSummaryHtml\(v, true\)/); assert.match(html, /\$\{envSummaryHtml\(data\.autoconf, true\)\}/)
+  assert.match(html, /envSummaryHtml\(v, true\)/); assert.match(settingsPanel({ autoconf: fullView() }).html, /class="settings-env"/)
   // 고를 줄도 첫 실행 안내(그리기와 저장)만 firstRun 으로 만든다
   assert.match(html, /const frRows = plan\.rows \? choiceRows\(v, T, \{ firstRun: true \}\) : \[\]/)
   assert.match(html, /choiceRowsHtml\(frRows, frPick\)/)
@@ -152,7 +153,7 @@ test('첫 실행 안내 제목: 고를 줄이 없으면 "감지한 것 중에서
     assert.doesNotMatch(I18N[lang].frTitleNone, lang === 'ko' ? /골라/ : /pick/i)
   }
   assert.equal(I18N.ko.frTitleNone, '첫 실행 안내 · 감지한 환경'); assert.equal(I18N.en.frTitleNone, 'First-run setup · what was detected')
-  assert.match(html, /<span class="caps">\$\{T\[firstRunTitleKey\(plan, frRows\)\]\}<\/span>/, '안내 머리가 이 함수로 제목을 고른다')
+  assert.match(html, /<span class="caps" id="frtitle">\$\{T\[firstRunTitleKey\(plan, frRows\)\]\}<\/span>/, '안내 머리가 이 함수로 제목을 고른다')
 })
 
 const chosen = (over = {}) => ({
@@ -172,8 +173,8 @@ test('고를 줄: 감지한 선택지만 싣고 지금 값을 미리 고른다 �
   const T = I18N.ko
   const rows = Object.fromEntries(choiceRows(fullView(), T).map((r) => [r.key, r]))
   assert.deepEqual(Object.keys(rows), ['click_target', 'front_app', 'core_target', 'agent_cmd'])
-  assert.deepEqual(rows.click_target.options.map((o) => o.value), ['terminal', 'web', 'both'], '데스크와 맞춘 웹 터미널이 있으면 세 선택')
-  assert.match(rows.click_target.hint, /ovis 7317 ↔ main/); assert.doesNotMatch(rows.click_target.hint, /7318/, '데스크를 못 맞춘 후보는 싣지 않는다')
+  assert.deepEqual(rows.click_target.options.map((o) => o.value), ['terminal', 'web'], '데스크와 맞춘 Ovis가 있을 때만 웹도 고를 수 있다')
+  assert.match(rows.click_target.hint, /Ovis 7317 ↔ main/); assert.doesNotMatch(rows.click_target.hint, /7318/, '데스크를 못 맞춘 후보는 싣지 않는다')
   assert.equal(rows.click_target.value, 'terminal')
   assert.deepEqual(rows.front_app.options.map((o) => o.value), ['Ghostty', 'Terminal', 'iTerm', ''])
   assert.equal(rows.front_app.value, 'Ghostty', '자동 감지한 앱을 미리 고른다')
@@ -182,14 +183,13 @@ test('고를 줄: 감지한 선택지만 싣고 지금 값을 미리 고른다 �
   assert.deepEqual(rows.agent_cmd.options.map((o) => o.value), ['claude', 'codex']); assert.equal(rows.agent_cmd.value, 'claude')
   // 감지한 것이 없으면 그 줄이 없다: 웹 터미널 없음 = 터미널 창 하나, 터미널 앱·Herdr 앱 줄 없음
   const bare = Object.fromEntries(choiceRows({ summary: { os: 'linux', ovis: [], herdr_app: { found: false }, herdr_core: { running: false }, options: { terminal_apps: [], agents: [] } }, chosen: chosen({ front_app: { value: '', origin: { source: 'default' } }, agent_cmd: { value: 'claude', origin: { source: 'default' } } }) }, T).map((r) => [r.key, r]))
-  assert.deepEqual(Object.keys(bare), ['click_target', 'agent_cmd'])
+  assert.deepEqual(Object.keys(bare), ['click_target'])
   assert.deepEqual(bare.click_target.options.map((o) => o.value), ['terminal']); assert.equal(bare.click_target.hint, T.chClickOnly)
-  assert.equal(bare.agent_cmd.options[0].note, T.chNotFound, '감지되지 않은 기본 명령은 그렇게 적는다')
-  // 사람이 정한 값이 목록에 없으면 그 값도 선택지로 보인다(cct 같은 자기 명령, 목록 밖 터미널 앱)
+  // 사람이 정한 값이어도 감지되지 않은 명령·앱은 선택지에 넣지 않는다.
   const own = Object.fromEntries(choiceRows(fullView({ chosen: chosen({ agent_cmd: { value: 'cct', origin: { source: 'env', name: 'AGENT_CMD' } }, front_app: { value: 'Warp', origin: { source: 'panel' } }, click_target: { value: 'both', origin: { source: 'panel' } } }) }), T).map((r) => [r.key, r]))
-  assert.deepEqual(own.agent_cmd.options.map((o) => o.value), ['cct', 'claude', 'codex']); assert.equal(own.agent_cmd.value, 'cct')
-  assert.ok(own.front_app.options.some((o) => o.value === 'Warp')); assert.equal(own.front_app.value, 'Warp')
-  assert.equal(own.click_target.value, 'both')
+  assert.deepEqual(own.agent_cmd.options.map((o) => o.value), ['claude', 'codex']); assert.equal(own.agent_cmd.value, 'claude')
+  assert.equal(own.front_app.options.some((o) => o.value === 'Warp'), false); assert.equal(own.front_app.value, '')
+  assert.equal(own.click_target.value, 'terminal')
   assert.deepEqual(choiceRows(null, T).map((r) => r.key), ['click_target'], '옛 서버·감지 실패여도 깨지지 않는다')
   // 첫 실행 안내(firstRun): 선택지가 하나뿐인 줄은 싣지 않는다 — 웹 터미널이 없으면 세션을 여는 곳(터미널 창 하나)이 빠진다. 설정은 다 싣는다
   const bareView = { summary: { os: 'linux', ovis: [], herdr_app: { found: false }, herdr_core: { running: false }, options: { terminal_apps: [], agents: [] } }, chosen: chosen({ front_app: { value: '', origin: { source: 'default' } }, agent_cmd: { value: 'claude', origin: { source: 'default' } } }) }
@@ -204,9 +204,9 @@ test('고를 줄: 감지한 선택지만 싣고 지금 값을 미리 고른다 �
   const oneApp = fullView({ summary: { ...fullView().summary, ovis: [], options: { terminal_apps: [{ name: 'Ghostty', showing: true, opens_new: true }], agents: ['claude', 'codex'] } } })
   assert.deepEqual(choiceRows(oneApp, T).find((r) => r.key === 'front_app').options.map((o) => o.value), ['Ghostty', ''], '설정: 앱 하나와 자동')
   assert.deepEqual(choiceRows(oneApp, T, { firstRun: true }).map((r) => r.key), ['core_target', 'agent_cmd'], '첫 실행 안내: 터미널 앱(앱 하나 + 자동) 줄이 없다')
-  // 사람이 정한 값이 목록 밖이면 그것도 고를 것이다(앱 둘 + 자동) — 그때는 싣는다
+  // 사람이 정한 값이 목록 밖이어도 감지된 앱은 하나라 묻지 않는다.
   const oneAppOwn = { ...oneApp, chosen: chosen({ front_app: { value: 'Warp', origin: { source: 'panel' } } }) }
-  assert.ok(choiceRows(oneAppOwn, T, { firstRun: true }).some((r) => r.key === 'front_app'))
+  assert.equal(choiceRows(oneAppOwn, T, { firstRun: true }).some((r) => r.key === 'front_app'), false)
   for (const lang of ['ko', 'en']) for (const r of choiceRows(fullView(), I18N[lang])) { assert.ok(r.label, `${lang}.${r.key} label`); for (const o of r.options) assert.ok(o.label, `${lang}.${r.key} option`) }
 })
 
@@ -218,7 +218,7 @@ test('저장할 값: 사람이 손댄 줄만 저장한다 — 손대지 않은 �
   assert.deepEqual(choicePatch(choiceRows(v, T), {}, v.chosen), {}, '손대지 않고 "이대로 시작"이면 아무것도 저장하지 않는다')
   assert.deepEqual(choicePatch(choiceRows(v, T), { core_target: 'terminal' }, v.chosen), { core_target: 'terminal' }, '손댄 줄만 보낸다 — 옆의 자동 감지 줄은 그대로 자동')
   assert.deepEqual(choicePatch(choiceRows(v, T), { front_app: 'Ghostty' }, v.chosen), { front_app: 'Ghostty' }, '미리 골라져 있던 값이라도 사람이 누르면 사람이 고른 값이다')
-  assert.deepEqual(choicePatch(choiceRows(v, T), { click_target: 'both', front_app: 'Terminal', core_target: 'terminal', agent_cmd: 'codex' }, v.chosen), { click_target: 'both', front_app: 'Terminal', core_target: 'terminal', agent_cmd: 'codex' })
+  assert.deepEqual(choicePatch(choiceRows(v, T), { click_target: 'web', front_app: 'Terminal', core_target: 'terminal', agent_cmd: 'codex' }, v.chosen), { click_target: 'web', front_app: 'Terminal', core_target: 'terminal', agent_cmd: 'codex' })
   assert.deepEqual(choicePatch(choiceRows(v, T), { front_app: '' }, v.chosen).front_app, undefined, '자동을 골랐고 저장한 값이 없으면 아무것도 보내지 않는다')
   const own = fullView({ chosen: chosen({ agent_cmd: { value: 'cct', origin: { source: 'env' } }, front_app: { value: 'Terminal', origin: { source: 'panel' } } }) })
   const keep = choicePatch(choiceRows(own, T), {}, own.chosen)
@@ -232,20 +232,18 @@ test('화면 배선: 안내 저장은 문지기(can) 뒤 POST /api/first-run, �
   assert.match(html, /post\('\/api\/first-run', \{ choices \}\)/)
   assert.match(html, /async function redetect\(\) \{\n\s+if \(!can\(\)\) return denied\(\)/)
   assert.match(html, /post\('\/api\/autoconf\/refresh', \{\}\)/)
-  const fn = html.match(/async function showSettings\(\) \{[\s\S]*?\n\}\n/)[0]
-  for (const k of ["orig('front_app')", "orig('agent_cmd')", 'orig(k)', 'data-origin="click_target"', 'envSummaryHtml(data.autoconf, true)']) assert.ok(fn.includes(k), k)
-  assert.ok(fn.indexOf('envSummaryHtml(data.autoconf, true)') < fn.indexOf('${langRow}\n  <div class="setrow cmdrow">'), '요약은 설정 항목보다 위')
+  const ui = settingsPanel({ autoconf: fullView(), origins: { click_target: { source: 'panel' }, front_app: { source: 'auto' }, core_target: { source: 'panel' }, agent_cmd: { source: 'env', name: 'AGENT_CMD' } } })
+  for (const k of ['click_target', 'front_app', 'core_target']) assert.ok(ui.html.includes(`data-origin="${k}"`), k)
+  assert.ok(ui.html.indexOf('class="settings-env"') < ui.html.indexOf('data-panel-pick="click_target"'))
+  assert.ok(ui.controls('core_target').length); ui.tab('session'); assert.match(ui.html, /data-origin="agent_cmd"/)
+  ui.tab('advanced'); assert.match(ui.html, /id="set-click-local"/)
   assert.match(html, /data-firstrun-open/)
-  assert.match(html, /<div class="firstrun" id="firstrun" hidden><\/div>/)
+  assert.match(html, /<div class="firstrun" id="firstrun" role="dialog" aria-modal="true" aria-labelledby="frtitle" tabindex="-1" hidden><\/div>/)
   // 서버 기본값(client_defaults)은 브라우저에 옮겨 적지 않는다 — 자동 값을 사람 값으로 굳히지 않는다.
   assert.doesNotMatch(html, /localStorage\.setItem\([^)]*srvDefaults/)
-  // 세션을 여는 곳은 서버 설정에 저장한다. 이 브라우저에만 적는 것은 "이 브라우저에서만 다르게"를 켰을 때뿐이고, 손대지 않았으면 아무것도 적지 않는다.
-  assert.match(html, /if \(localEl\?\.checked\) \{ if \(pendingMode !== loadedMode \|\| !hasLocalClick\(\)\) setClickMode\(pendingMode\) \}/)
-  assert.match(html, /else if \(pendingMode !== loadedMode\) patch\.click_target = pendingMode/)
-  assert.ok(fn.includes('data-origin="core_target"') && fn.includes('data-core-target'), 'Herdr 앱 세션을 여는 곳 항목')
-  assert.ok(fn.includes('id="set-click-local"'), '이 브라우저에서만 다르게')
+  // Global vs browser-only persistence is exercised via the real panel handlers in settings-panel.test.mjs.
   assert.match(html, /data-redetect/)
-  for (const lang of ['ko', 'en']) for (const k of ['oPanel', 'oEnv', 'oEnvShell', 'oAuto', 'oDefault', 'oCard', 'oBrowser', 'envTitle', 'envUnknown', 'frTitle', 'frTitleNone', 'frHint', 'frOk', 'frClose', 'frRo', 'frSaved', 'frReopen', 'clickLabel', 'clickTerminal', 'clickWeb', 'clickBoth', 'clickLocal', 'clickLocalHint', 'chClickOnly', 'chClickWeb', 'chShowing', 'chRaiseOnly', 'chAutoNote', 'chNotFound', 'chCore', 'chCoreApp', 'chCoreHint', 'redetect', 'redetecting', 'redetected', 'redetectFail']) assert.ok(I18N[lang][k], `${lang}.${k}`)
+  for (const lang of ['ko', 'en']) for (const k of ['oPanel', 'oEnv', 'oEnvShell', 'oAuto', 'oDefault', 'oCard', 'oBrowser', 'envTitle', 'envUnknown', 'frTitle', 'frTitleNone', 'frHint', 'frOk', 'frClose', 'frRo', 'frSaved', 'frReopen', 'clickLabel', 'clickTerminal', 'clickWeb', 'clickLocal', 'clickLocalHint', 'chClickOnly', 'chClickWeb', 'chShowing', 'chRaiseOnly', 'chAutoNote', 'chWinDefault', 'chCore', 'chCoreApp', 'chCoreHint', 'redetect', 'redetecting', 'redetected', 'redetectFail']) assert.ok(I18N[lang][k], `${lang}.${k}`)
 })
 
 test('서버: 읽기 전용이면 안내를 띄우지 않고 POST /api/first-run은 read_only, 아니면 선택이 설정 값으로 저장되고 다시 뜨지 않는다', async () => {
@@ -301,10 +299,10 @@ test('서버: 안내에서 고른 값들이 설정으로 저장되고, 모르는
     // 저장한 값은 자동 감지가 달라져도 그대로다
     setAutoValues({ values: { front_app: 'Terminal', agent_cmd: 'codex' }, reasons: {}, summary: { os: 'darwin' } })
     assert.equal(getSettings(db).front_app, 'Ghostty'); assert.equal(getSettings(db).agent_cmd, 'claude')
-    // 설정에서 바꾸면 그 값이 쓰인다
+    // 예전 '둘 다'와 함께 보낸 다른 설정도 변경되지 않는다.
     const set = await fetch(`${base}/api/settings`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ settings: { click_target: 'both', core_target: 'app' } }) })
-    assert.equal(set.status, 200)
-    assert.equal(getSettings(db).click_target, 'both'); assert.equal(getSettings(db).core_target, 'app')
+    assert.equal(set.status, 400)
+    assert.equal(getSettings(db).click_target, 'terminal'); assert.equal(getSettings(db).core_target, 'terminal')
   } finally { srv.close(); setAutoValues(null) }
 })
 
@@ -352,14 +350,14 @@ test('서버: 다시 감지 — POST /api/autoconf/refresh가 자동 값을 갈�
     assert.equal(runs, 1, '안내를 확인하기 전: 시간이 지나 물으면 다시 감지한다')
     assert.equal(late.summary.ovis[0].port, 7317); assert.equal(late.first_run.ask_click, true)
     Date.now = realNow
-    await post('/api/first-run', { choices: { click_target: 'both' } })
+    assert.equal((await post('/api/first-run', { choices: { click_target: 'web' } })).status, 200)
     Date.now = () => realNow() + 10 * FIRST_RUN_REDETECT_MS
     await fetch(`${base}/api/autoconf`)
     assert.equal(runs, 1, '확인한 뒤에는 저절로 다시 감지하지 않는다')
     const r = await post('/api/autoconf/refresh')
     assert.equal(r.status, 200); assert.equal(runs, 2, '단추로는 언제든 다시 감지한다')
     const body = await r.json()
-    assert.equal(body.ok, true); assert.equal(body.chosen.click_target.value, 'both', '사람이 정한 값은 그대로')
+    assert.equal(body.ok, true); assert.equal(body.chosen.click_target.value, 'web', '사람이 정한 값은 그대로')
     process.env.WHOSUP_READONLY = '1'
     assert.equal((await post('/api/autoconf/refresh')).status, 403)
   } finally { Date.now = realNow; delete process.env.WHOSUP_READONLY; srv.close(); setAutoValues(null) }

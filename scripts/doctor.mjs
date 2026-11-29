@@ -9,13 +9,14 @@
 // 스냅숏은 진단 기록일 뿐이다: whosup은 이 파일을 읽어 동작을 정하지 않는다(OS 판단은 언제나 process.platform).
 // 아무것도 고치거나 띄우지 않는다. herdr에는 --version과 session list만 묻는다. 토큰·키 값은 읽지도 찍지도 않는다.
 import { execFile, spawnSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { arch, homedir, release } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { join } from 'node:path'
 import { bin, herdrCommand, parseSessionJson, parseSessionTable } from '../src/runtime/herdr.mjs'
 import * as core from '../src/runtime/core.mjs'
-import { connectTarget, isWindows, platform } from '../src/platform.mjs'
+import { connectTarget, isWindows, platform, which } from '../src/platform.mjs'
+export { which }
 
 const argv = process.argv.slice(2)
 const STATE = process.env.WHOSUP_STATE_DIR || process.env.HERDR_PLUGIN_STATE_DIR || join(homedir(), '.config', 'whosup')
@@ -24,17 +25,6 @@ const run = (file, args, timeout = 5000) => new Promise((resolve) => {
   execFile(file, args, { encoding: 'utf8', timeout, killSignal: 'SIGKILL', windowsHide: true }, (err, stdout, stderr) =>
     resolve(err ? { ok: false, code: err.code ?? null, out: String(stdout || ''), err: String(stderr || err.message || '').trim().split('\n')[0].slice(0, 200) } : { ok: true, out: String(stdout) }))
 })
-// PATH에서 실행 파일 찾기(실행하지 않고 파일만 본다). 윈도우는 PATHEXT(.EXE 등)를 붙여 본다.
-// 윈도우 스토어 앱의 실행 별칭(…\WindowsApps\wt.exe)은 0바이트 재분석 지점이라 existsSync가 false(stat EACCES)를 낸다
-// — 링크 자체가 있으면(lstat) 있는 것으로 본다(윈도우 실기기 실측 2026-11-11).
-const present = (p, win) => { if (existsSync(p)) return true; if (!win) return false; try { lstatSync(p); return true } catch { return false } }
-export function which(name, env = process.env, win = isWindows()) {
-  const exts = win ? ['', ...String(env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)] : ['']
-  for (const dir of String(env.PATH || env.Path || '').split(win ? ';' : delimiter).filter(Boolean)) {
-    for (const ext of exts) { const p = join(dir, name + ext); if (present(p, win)) return p }
-  }
-  return null
-}
 const probe = (target, timeoutMs = 1500) => new Promise((resolve) => {
   const sock = createConnection(target)
   const done = (r) => { clearTimeout(t); sock.destroy(); resolve(r) }

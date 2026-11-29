@@ -14,6 +14,7 @@ import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startNamedCore, agentTerm, appTerm, term } from '../test-support/fake-core.mjs'
 import { writeBridgeFile } from '../test-support/fake-ovis.mjs'
+import { settingsPanel } from '../test-support/settings-panel.mjs'
 
 const dir = mkdtempSync(join(tmpdir(), 'wv-'))
 const STATE = join(dir, 'st')
@@ -133,7 +134,8 @@ async function appServer({ fakeCore = B, coreName = OTHER, locked = false, regis
       if (api.drop?.(req.method, url.pathname)) return req.socket.destroy()
       if (api.hang?.(req.method, url.pathname)) return
       const wait = api.delay?.(req.method, url.pathname) || 0
-      if (wait) setTimeout(answer, wait); else answer()
+      if (api.beforeAnswer) api.beforeAnswer(req.method, url.pathname).then(answer)
+      else if (wait) setTimeout(answer, wait); else answer()
      function answer() {
       if (res.destroyed || res.socket?.destroyed) return
       const json = (code, o) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(o)) }
@@ -360,9 +362,9 @@ test('④ 이동: 서버가 살아 있으면 그 세션의 웹 주소(이번에 
   // 창을 올리지 않는 클릭(브라우저가 탭을 연다): 주소만 돌려준다
   const a = await core.focus(`${OTHER}/t1`, { raise: false, seq: seq(), incarnation: inc(B, 't1') })
   assert.deepEqual([a.window, a.url, a.app, seen], ['skipped', paneUrl(S.port, 't1'), APP, []])
-  // 창을 올려 달라는 클릭: 예전처럼 그 앱 창을 올리고(앱 안의 세션은 고르지 못한다), 주소도 함께 돌려준다
+  // 앱이 자체 링크를 모르면 정확한 세션을 볼 수 있는 브라우저 탭을 연다.
   const b = await core.focus(`${OTHER}/t1`, { seq: seq() })
-  assert.deepEqual([b.window, b.url, seen], ['app_only', paneUrl(S.port, 't1'), [['running?', APP], ['raise', APP, { launch: false }]]])
+  assert.deepEqual([b.window, b.url, seen], ['browser', paneUrl(S.port, 't1'), []])
   // 서버에는 살아 있는지 묻기만 했다: 조작 요청이 하나도 없다(pane/focus 는 그 앱이 받지 않는다 — 404 unsupported)
   assert.deepEqual([S.posts(), [...new Set(S.gets())]], [[], ['/api/health']])
   assert.deepEqual(methods(B).filter((m) => m !== 'terminal.get'), [])
@@ -378,9 +380,9 @@ test('④ 이동: 서버가 살아 있으면 그 세션의 웹 주소(이번에 
   setAutoValues({ cores: [profile()] })
   seen.length = 0
   const c = await core.focus(`${OTHER}/t1`, { seq: seq() })
-  assert.deepEqual([c.window, c.url, seen.map((x) => x[0])], ['app_only', undefined, ['running?', 'raise']])
+  assert.deepEqual([c.window, c.url, seen.map((x) => x[0])], ['opened', undefined, ['terminal']])
   core._setWindowOps({ appRunning: async () => false })
-  assert.deepEqual([(await core.focus(`${OTHER}/t1`, { seq: seq() })).window, (await core.focus(`${OTHER}/t1`, { seq: seq(), raise: false })).url], ['app_closed', undefined])
+  assert.deepEqual([(await core.focus(`${OTHER}/t1`, { seq: seq() })).window, (await core.focus(`${OTHER}/t1`, { seq: seq(), raise: false })).url], ['opened', undefined])
   assert.deepEqual(core.featuresOf(`${OTHER}/t1`).focus, { means: 'app_window', reason: 'app_required' })
 })
 
@@ -487,7 +489,7 @@ test('⑦ 포트를 기억해 두지 않는다: 앱을 다시 켜 포트가 바�
 
   // 등록 파일이 없고 desktop.json 만 있다: 그 포트의 서버가 이 코어를 보여 준다고 답하면 쓴다. server 가 null 이면(꺼진 앱) 쓰지 않는다
   const S3 = await appServer({ register: false, desktop: true })
-  assert.deepEqual(await ovis.findServer(OTHER, { app: APP }), { state: 'ok', port: S3.port })
+  assert.deepEqual(await ovis.findServer(OTHER, { app: APP }), { state: 'ok', port: S3.port, uniqueEndpoint: true })
   assert.deepEqual(await ovis.findServer(OTHER), { state: 'none' }, '앱 이름을 모르면 desktop.json 을 찾을 수 없다(등록부만 본다)')
   const r3 = await core.newSession({ session: `core:${OTHER}@`, cwd: WORK, raise: false })
   assert.deepEqual(S3.posts().map((p) => p[0]), ['/api/workspace/create'])
@@ -636,35 +638,22 @@ test('Herdr 앱의 코어: 앱의 pane 닫기가 실패한 뒤 코어에서 직�
   assert.deepEqual(liveAddrs(A), ['t1'])
 })
 
-test('이동 클릭의 순번: 그 앱의 서버가 늦게 답해도 먼저 누른 클릭이 나중 클릭보다 뒤에 창을 올리지 않는다 — 서버 찾기를 창 올리기 앞에서 기다리지 않는다 (R2)', async () => {
+test('소유 코어 확인 중 더 새 클릭이 오면 먼저 누른 세션의 링크나 탭을 열지 않는다', { timeout: 5000 }, async () => {
   await reset()
   const S = await appServer()
-  S.delay = (m, p) => (p === '/api/health' ? 700 : 0)          // 바쁜 서버: health 에 늦게 답한다
+  const arrived = Promise.withResolvers(), release = Promise.withResolvers()
+  S.beforeAnswer = async (m, p) => { if (p === '/api/health') { arrived.resolve(); await release.promise } }
   setAutoValues({ cores: [profile(S.port)] })
   A.add(agentTerm('t1', 'idle', { labels: { 'herdr.space': 'spA', 'herdr.tab': 'tb1', where: 'my project / 1' }, cwd: WORK }))
   B.add(agentTerm('t1', 'working', { labels: appTerm('t0').labels, cwd: WORK }))
   const moved = []                                             // 창이 움직인 순서
   core._setWindowOps({ appRunning: async () => true, raiseApp: async (n) => { moved.push(`raise ${n}`); return 'raised' }, openWindowRunning: async () => { moved.push('terminal window'); return 'opened' } })
-  const t0 = Date.now()
-  let healthAt = null
   const older = core.focus(`${OTHER}/t1`, { seq: seq() })      // 먼저 누른 클릭: 그 앱의 세션
-  older.then(() => { healthAt = Date.now() - t0 })
-  const raisedSoon = async () => { for (let i = 0; i < 40 && !moved.length; i++) await sleep(10) }   // 서버의 답(700ms)보다 한참 앞에서 그만 기다린다
-  await raisedSoon()
-  assert.deepEqual(moved, [`raise ${APP}`], '먼저 누른 클릭의 창은 서버의 답을 기다리지 않고 바로 올라왔다')
-  const newer = await core.focus('default/t1', { seq: seq() }) // 나중에 누른 클릭: 다른 코어(Herdr 앱)의 세션
+  await arrived.promise
+  const newer = await core.focus('default/t1', { seq: seq() })
+  release.resolve()
   const first = await older
-  assert.deepEqual(moved, [`raise ${APP}`, `raise ${core.appName()}`], '나중에 누른 클릭의 창이 마지막에 올라온다(앞에 남는다)')
-  assert.deepEqual([first.window, first.url, newer.window], ['app_only', paneUrl(S.port, 't1'), 'raised'], '주소는 창을 올린 뒤에 받아 결과에 싣는다')
-  assert.ok(healthAt >= 600, `먼저 누른 클릭의 답은 서버의 답을 기다렸다(${healthAt}ms)`)
-  // 서버의 답을 기다리는 사이 들어온 더 새 클릭이 있어도, 창을 이미 올린 클릭이 뒤늦게 창을 다시 올리지 않는다
-  moved.length = 0
-  const again = core.focus(`${OTHER}/t1`, { seq: seq() })
-  await raisedSoon()
-  await core.focus('default/t1', { seq: seq() })
-  await again
-  assert.deepEqual(moved, [`raise ${APP}`, `raise ${core.appName()}`])
-  S.delay = null
+  assert.deepEqual([first.window, newer.window, moved, LAUNCHES], ['superseded', 'raised', [`raise ${core.appName()}`], []])
   await S.close()
   assertPlainLoopback(S)
 })
@@ -912,14 +901,14 @@ test('보드 서버 끝에서 끝까지 — 그 앱이 켜져 있다: 새 세션
     const raised = []
     core._setWindowOps({ appRunning: async () => true, raiseApp: async (n, split, opt) => { raised.push([n, opt]); return 'raised' } })
     const o2 = await W.post('/api/open', { id: W.idOf(`${OTHER}/t2`), seq: seq(), raise: true, web: false })
-    assert.deepEqual([o2.status, o2.data.code, o2.data.window, o2.data.app, o2.data.url, o2.data.means, raised], [200, 'focused_app_only', 'app_only', APP, paneUrl(S.port, 't2'), 'open_url', [[APP, { launch: false }]]])
+    assert.deepEqual([o2.status, o2.data.code, o2.data.window, o2.data.app, o2.data.url, o2.data.means, raised], [200, 'focused', 'browser', APP, paneUrl(S.port, 't2'), 'open_url', []])
     // 창을 올릴 수 없는 운영체제(그 앱이 떠 있는지 알 길이 없다)·올리기가 실패한 경우에도 주소는 실린다: 화면이 연 탭이 그 세션을 보여 준다
     core._setWindowOps({ appRunning: async () => null })
     const o3 = await W.post('/api/open', { id: W.idOf(`${OTHER}/t2`), seq: seq(), raise: true, web: true })
-    assert.deepEqual([o3.data.ok, o3.data.code, o3.data.url, o3.data.means], [true, 'app_raise_unsupported', paneUrl(S.port, 't2'), 'open_url'])
+    assert.deepEqual([o3.data.ok, o3.data.window, o3.data.url, o3.data.means], [true, 'browser', paneUrl(S.port, 't2'), 'open_url'])
     core._setWindowOps({ appRunning: async () => true, raiseApp: async () => 'failed' })
     const o4 = await W.post('/api/open', { id: W.idOf(`${OTHER}/t2`), seq: seq(), raise: true, web: true })
-    assert.deepEqual([o4.data.ok, o4.data.code, o4.data.url], [true, 'app_raise_failed', paneUrl(S.port, 't2')])
+    assert.deepEqual([o4.data.ok, o4.data.window, o4.data.url], [true, 'browser', paneUrl(S.port, 't2')])
     assert.deepEqual([S.posts(), [...new Set(S.gets())]], [[], ['/api/health']])
     core._setWindowOps(noWindows)
 
@@ -997,7 +986,7 @@ test('보드 서버 끝에서 끝까지 — 그 앱이 꺼져 있다: 새 세션
     assert.deepEqual([c3.status, c3.data.means, liveAddrs(B), { ...W.rowOf(`${OTHER}/t2`) }], [200, 'core_socket', ['t3'], { status: 'gone', archived: 1 }])
     // 이동: 주소가 없다. 창을 올려 달라는 클릭은 그 앱이 꺼져 있다고 알린다(켜지 않는다)
     const o = await W.post('/api/open', { id: W.idOf(`${OTHER}/t3`), seq: seq(), raise: true, web: false })
-    assert.deepEqual([o.status, o.data.ok, o.data.code, o.data.app, o.data.url, o.data.means], [200, true, 'app_closed', APP, undefined, undefined])
+    assert.deepEqual([o.status, o.data.ok, o.data.code, o.data.url, o.data.means], [200, true, 'window_off', undefined, undefined])
     // 앱을 다시 켰다(포트가 바뀌었다): 프로필이 아직 옛 포트여도 새 세션은 새 서버로 간다
     const S2 = await appServer()
     assert.notEqual(S2.port, S.port)
@@ -1103,12 +1092,12 @@ test('세션을 여는 곳을 아무도 정하지 않았을 때만 "탭으로만
   assert.equal(clientDefaultsOf(db)['whosup-open-url-app'], 'on')
   // 자동 감지가 고른 값은 사람이 정한 것이 아니다: 그 규칙은 켜진 채다
   setAutoValues({ values: { click_target: 'both' }, reasons: {}, cores: [] })
-  assert.deepEqual([clientDefaultsOf(db)['whosup-open-url-app'], clientDefaultsOf(db)['whosup-open-url-on']], ['on', 'on'], '자동 감지가 고른 값')
+  assert.deepEqual([clientDefaultsOf(db)['whosup-open-url-app'], clientDefaultsOf(db)['whosup-open-url-on']], ['on', 'off'], '자동 감지의 옛 both는 터미널로 읽는다')
   setAutoValues(null)
   assert.equal(setSettings(db, { click_target: 'terminal' }).ok, true)
   assert.deepEqual([clientDefaultsOf(db)['whosup-open-url-app'], clientDefaultsOf(db)['whosup-open-url-on']], ['off', 'off'], '설정·첫 실행 안내에서 터미널 창을 골랐다')
-  assert.equal(setSettings(db, { click_target: 'both' }).ok, true)
-  assert.deepEqual([clientDefaultsOf(db)['whosup-open-url-app'], clientDefaultsOf(db)['whosup-open-url-on']], ['off', 'on'])
+  assert.equal(setSettings(db, { click_target: 'both' }).ok, false)
+  assert.deepEqual([clientDefaultsOf(db)['whosup-open-url-app'], clientDefaultsOf(db)['whosup-open-url-on']], ['off', 'off'])
   // 주소 틀: 자기 서버로 보여 주는 앱의 코어의 것만 터미널 보기를 붙인다. 이미 붙어 있거나 다른 모양이면 그대로 둔다
   setAutoValues({ values: { 'open_url:side': 'http://127.0.0.1:48010/?pane={pane}' }, reasons: {}, cores: [plainProfile(48011)] })
   const d = clientDefaultsOf(db)
@@ -1213,9 +1202,14 @@ test('이 브라우저에서 터미널 창을 따로 골라 둔 사람은, 그 �
   assert.equal(Object.hasOwn(legacy.localStorage, 'whosup-open-url-app'), false, '읽기만 한다 — 브라우저 저장소에 옮겨 적지 않는다')
   // 두 열쇠 가운데 하나만 남아 있어도 "따로 골랐다"(설정 화면의 hasLocalClick 과 같은 판정)
   assert.deepEqual(press({ 'whosup-raise': 'on' }), { url: '', raise: true })
-  // 예전에 웹 터미널·둘 다를 골라 둔 브라우저: 탭을 연다 — 탭으로만 보여 줄 수 있는 세션이므로 앱 창은 올리지 않는다(U2)
+  // 명시적인 웹 선택은 유지되지만 폐기된 '둘 다'는 부팅 때 터미널로 전환한다.
   assert.deepEqual(press({ 'whosup-open-url-on': 'on', 'whosup-raise': 'off' }), { url, raise: false })
-  assert.deepEqual(press({ 'whosup-open-url-on': 'on', 'whosup-raise': 'on' }), { url, raise: false })
+  const both = { 'whosup-open-url-on': 'on', 'whosup-raise': 'on' }
+  assert.deepEqual(press(both), { url: '', raise: true })
+  const current = { ...defaults, 'whosup-core-target': 'app', 'whosup-core-app': 'ovis', 'whosup-web-available': 'on' }
+  const migrated = pageOf(both, current)
+  assert.deepEqual([migrated.localStorage['whosup-open-url-on'], migrated.clickMode(), migrated.clickPlan(appCard(ON))],
+    ['off', 'terminal', { url, raise: true, pendingTab: true }], 'herdr 터미널로 전환해도 코어 앱의 브라우저 대체 경로는 남는다')
   // 여는 곳이 아닌 것(주소·언어 등)만 저장한 브라우저는 "따로 골랐다"가 아니다: 서버 기본값대로
   assert.deepEqual(press({ 'whosup-open-url:elsewhere': 'http://127.0.0.1:48030/?pane={pane}', 'whosup-lang': 'ko' }), { url, raise: false })
   // 이 판에서 고르면(setClickMode) 그 열쇠까지 적는다 — 결과는 같다
@@ -1228,7 +1222,8 @@ test('이 브라우저에서 터미널 창을 따로 골라 둔 사람은, 그 �
   assert.deepEqual(['whosup-raise', 'whosup-open-url-on', 'whosup-open-url', 'whosup-open-url-app'].map(mixed.lsGet), ['off', 'on', null, 'off'])
   assert.equal(pageOf({}, {}).lsGet('whosup-open-url-app'), null)
   // 설정 화면의 "이 브라우저에만 따로 정한 값이 있는지"도 같은 판정을 쓴다
-  assert.match(HTML, /const hasLocalClick = \(\) => localClickOf\(lsLocal\)/)
+  assert.equal(settingsPanel({}, { saved: { ...legacy.localStorage } }).draft.localOnly, true)
+  assert.equal(settingsPanel({}, { saved: { 'whosup-lang': 'ko' } }).draft.localOnly, false)
 })
 
 test('화면의 세션 누르기: 서버가 알려 준 주소가 방금 연 탭과 포트만 다르면 그 탭을 다시 보내고, 탭으로 보여 준 세션은 "앱 안에서 골라 주세요"가 아니라 탭으로 열었다고 말한다', async () => {
@@ -1281,7 +1276,7 @@ test('화면의 세션 누르기: 서버가 알려 준 주소가 방금 연 탭�
 test('화면의 단추와 새 세션 창: 닫기·이어서 열기는 카드의 caps 로 보이고, 그 앱의 "새 데스크" 자리는 다른 데스크와 같은 단추 줄에 뜬다. 앱이 꺼져 새 세션을 못 여는 코어는 까닭 한 줄로 알린다', () => {
   // 닫기·이어서 열기 단추는 caps 로 정한다(런타임 이름·앱 이름으로 가리지 않는다) — 그 앱이 켜져 있으면 caps 에 들어온다(위 보드 서버 시험)
   assert.match(HTML, /\$\{c\.caps\.includes\('close'\) \? `<button data-closepane=/)
-  assert.match(HTML, /st === 'shell' && !ro && c\.caps\.includes\('resume'\) \? `<button class="resume" data-resume=/)
+  assert.match(HTML, /st === 'shell' && !ro && c\.caps\.includes\('resume'\) && \(!omoCell \|\| c\.resume\) \? `<button class="resume" data-resume=/)   // omo 칸은 이어 열 대화가 있을 때만
   assert.match(HTML, /c\.caps && !c\.caps\.includes\('resume'\) \? '' : `<button data-resume=/)
   // 새 세션 창의 대상: 같은 단추 줄(.seg) 안에 이름만 달리 적는다
   for (const [lang, T] of Object.entries(I18N)) {
@@ -1364,6 +1359,77 @@ test('데스크 켜기(Herdr 앱): 새로 만든 공간의 첫 터미널에도 �
 })
 
 // ── 앱 링크(ovis://open?pane=…) ─────────────────────────────────────
+test('앱 링크 소유권: 읽기 목록 밖의 Ovis 코어도 같은 t1을 가질 수 있다', async () => {
+  await reset()
+  const left = await startNamedCore(STATE, 'owner-one', join(dir, 'one.sock'))
+  const right = await startNamedCore(STATE, 'owner-two', join(dir, 'two.sock'))
+  const visible = await appServer({ fakeCore: left, coreName: left.name })
+  const hidden = await appServer({ fakeCore: right, coreName: right.name, register: false })
+  const registration = writeBridgeFile(REG, { port: hidden.port, socketPath: join(UD, 'hidden', 'bridge.sock') })
+  left.add(appTerm('t1', { cwd: WORK })); right.add(appTerm('t1', { cwd: WORK }))
+  linkApp()
+  // Pin exactly one core on the board, even when detection saw both (or has not yet seen the second).
+  process.env.HC_SESSION = left.name; process.env.HC_SOCKET = left.path
+  const ref = `${left.name}/t1`, p = { ...profile(visible.port), name: left.name }
+  try {
+    for (const profiles of [[p, { ...profile(hidden.port), name: right.name }], [p]]) {
+      setAutoValues({ cores: profiles })
+      assert.deepEqual(core.profilesView().map((p) => p.name), [left.name])
+      LAUNCHES.length = 0
+      const result = await core.focus(ref, { seq: seq() })
+      assert.deepEqual([result.window, result.url, LAUNCHES], ['browser', paneUrl(visible.port, 't1'), [tabOf(visible.port, 't1')]])
+      assert.deepEqual(hidden.posts(), [])
+    }
+    // Reverse the filter: the same address now belongs to the other selected endpoint.
+    process.env.HC_SESSION = right.name; process.env.HC_SOCKET = right.path
+    setAutoValues({ cores: [{ ...profile(hidden.port), name: right.name }] })
+    LAUNCHES.length = 0
+    assert.equal((await core.focus(`${right.name}/t1`, { seq: seq() })).window, 'browser')
+    assert.deepEqual(LAUNCHES, [tabOf(hidden.port, 't1')])
+    process.env.HC_SESSION = left.name; process.env.HC_SOCKET = left.path
+    setAutoValues({ cores: [p] })
+    // A registered but unidentifiable peer cannot establish sole ownership either.
+    hidden.fail = () => [403, {}]
+    LAUNCHES.length = 0
+    assert.equal((await core.focus(ref, { seq: seq() })).window, 'browser')
+    assert.deepEqual(LAUNCHES, [tabOf(visible.port, 't1')])
+    unlinkSync(registration)
+    setAutoValues({ cores: [p], values: { ovis: [visible.port, hidden.port] } })
+    LAUNCHES.length = 0
+    assert.equal((await core.focus(ref, { seq: seq() })).window, 'browser')
+    assert.deepEqual(LAUNCHES, [tabOf(visible.port, 't1')], 'discovery-only peer with no usable core profile')
+    await hidden.close()
+    setAutoValues({ cores: [p], values: { ovis: [visible.port] } })
+    LAUNCHES.length = 0
+    assert.equal((await core.focus(ref, { seq: seq() })).window, 'app_link')
+    assert.deepEqual(LAUNCHES, [linkOf('t1')])
+  } finally { delete process.env.HC_SOCKET; delete process.env.HC_SESSION; await hidden.close(); await visible.close(); await left.close(); await right.close() }
+})
+
+test('core_app은 소유 코어만 열고, core_target=terminal은 앱 링크보다 먼저다', async () => {
+  await reset()
+  const S = await appServer()
+  setAutoValues({ cores: [profile(S.port)] })
+  A.add(appTerm('t1', { cwd: WORK })); B.add(appTerm('t1', { cwd: WORK }))
+  linkApp()
+  const attached = []
+  core._setWindowOps({ ...noWindows, openWindowRunning: async (argv, key, env) => {
+    attached.push(env?.HC_SESSION || argv.find((s) => s.startsWith('HC_SESSION='))?.slice(11)); return 'opened'
+  } })
+  try {
+    for (const [target, app, owner, reason] of [['app', 'ovis', 'default', 'different_core'], ['app', 'herdr', OTHER, 'different_core'], ['terminal', 'ovis', OTHER, undefined]]) {
+      core.setOpenIn(target, app)
+      const opened = await core.focus(`${owner}/t1`, { seq: seq(), pendingTab: true })
+      assert.deepEqual([opened.window, opened.fallback, opened.url, attached.at(-1)], ['opened', reason, undefined, owner])
+    }
+    assert.deepEqual([LAUNCHES, appCalls().filter((c) => c[0] === 'do')], [[], []])
+    core.setOpenIn('app', 'ovis')
+    setAutoValues({ cores: [profile(S.port), { ...profile(S.port), name: 'another-bridge' }] })
+    assert.equal((await core.focus(`${OTHER}/t1`, { seq: seq() })).window, 'browser')
+    assert.deepEqual(LAUNCHES, [tabOf(S.port, 't1')], 'a global app link carries no core name')
+  } finally { core.setOpenIn('app'); await S.close() }
+})
+
 test('앱 링크: 깔린 앱이 링크를 알면 누르기·새 세션이 그 링크로 앱 창에서 그 세션을 고르게 한다(브라우저 탭 아님). 창을 올리지 말라는 클릭은 링크도 열지 않는다', async () => {
   await reset()
   const S = await appServer()
@@ -1406,10 +1472,10 @@ test('앱 링크: 깔린 앱이 링크를 모르면(0.5.3) 예전 그대로다 �
   const a = await core.focus(`${OTHER}/t1`, { seq: seq(), raise: false })
   assert.deepEqual([a.window, a.url, a.opened, a.means], ['skipped', paneUrl(S.port, 't1'), undefined, undefined])
   const b = await core.focus(`${OTHER}/t1`, { seq: seq() })
-  assert.deepEqual([b.window, b.opened], ['app_closed', undefined], '창을 올리는 클릭: 예전처럼 앱 창 올리기(가짜 창 조작에서는 앱이 꺼져 있다)')
+  assert.deepEqual([b.window, b.opened], ['browser', 'browser'])
   const n = await core.newSession({ session: `core:${OTHER}@`, cwd: WORK, command: 'claude' })
-  assert.deepEqual([n.window, n.opened], ['app_closed', undefined])
-  assert.deepEqual(LAUNCHES, [])
+  assert.deepEqual([n.window, n.opened], ['browser', 'browser'])
+  assert.deepEqual(LAUNCHES, [tabOf(S.port, 't1'), tabOf(S.port, n.pane)])
   // 링크를 아는 앱 묶음이 있어도 프로필에 앱 이름이 없으면(macOS) 쓰지 않는다
   linkApp()
   setAutoValues({ cores: [{ name: OTHER, focus: false, url: ovis.paneUrlTemplate(S.port) }] })
@@ -1437,7 +1503,7 @@ test('앱 링크: 링크를 여는 명령이 실패하면 그 세션의 주소�
   const raised = []
   core._setWindowOps({ ...noWindows, appRunning: async () => true, raiseApp: async (...a) => { raised.push(a[0]); return 'raised' } })
   const r2 = await core.focus(`${OTHER}/t1`, { seq: seq() })
-  assert.deepEqual([r2.window, r2.opened, LAUNCHES.length, raised], ['app_only', undefined, 2, [APP]])
+  assert.deepEqual([r2.window, r2.opened, LAUNCHES.length, raised], ['off', undefined, 2, []])
   await S.close()
 })
 
@@ -1451,11 +1517,12 @@ test('앱 링크: 다른 세션은 그대로다 — Herdr 앱 코어의 세션�
   await core.focus('default/t1', { seq: seq() })
   await core.newSession({ session: 'core:spA', cwd: WORK, command: 'claude' })
   assert.deepEqual(LAUNCHES, [], 'Herdr 앱 코어: herdr-app 으로만')
-  // 프로필이 없는 코어(보기 전용)
+  // 마지막 프로필을 기억해도 확실한 코어의 서버 주소만 쓴다. 등록부가 사라지면 링크도 브라우저도 열지 않는다.
+  await S.close()
   setAutoValues(null)
   B.add(appTerm('t1', { cwd: WORK }))
   core.keepReading([OTHER])
-  try { await core.focus(`${OTHER}/t1`, { seq: seq() }) } catch {}
+  assert.equal((await core.focus(`${OTHER}/t1`, { seq: seq() })).window, 'off')
   assert.deepEqual(LAUNCHES, [])
   core.keepReading([])
   await S.close()
@@ -1494,7 +1561,7 @@ test('앱 링크 — 보드 서버 끝에서 끝까지: 누르기·새 세션의
   } finally { await W.close(); await S.close() }
 })
 
-test('앱 링크 — 화면의 클릭 계획: 이동의 수단이 app_link 인 세션은 "탭으로만 보여 줄 세션"이 아니다 — 여는 곳을 아무도 정하지 않았으면 탭을 열지 않고 서버에 창을 보이게 한다. 웹 터미널·둘 다를 고른 사람은 그 값 그대로다', () => {
+test('앱 링크 — herdr의 웹 선택에 관계없이 코어 앱 링크는 서버에 맡기고, 구 서버의 명시적 웹 설정은 보존한다', () => {
   const LINKED = ovis.coreFeatures({ server: 'ok', app: APP, link: true })
   const tpl = { [`whosup-open-url-core:${OTHER}`]: ovis.paneUrlTemplate(48021) }
   const url = paneUrl(48021, 't4')
@@ -1502,9 +1569,21 @@ test('앱 링크 — 화면의 클릭 계획: 이동의 수단이 app_link 인 �
   assert.equal(web.tabOnly(appCard(LINKED)), false)
   assert.deepEqual(plan(appCard(LINKED), { ...tpl, 'whosup-open-url-on': 'off', 'whosup-raise': 'on', 'whosup-open-url-app': 'on' }), { url: '', raise: true }, '기본값: 링크로 앱 창에서(서버가 연다)')
   assert.deepEqual(plan(appCard(LINKED), { ...tpl, 'whosup-open-url-on': 'on', 'whosup-raise': 'off' }), { url, raise: false }, '웹 터미널을 고른 사람: 탭만')
-  assert.deepEqual(plan(appCard(LINKED), { ...tpl, 'whosup-open-url-on': 'on', 'whosup-raise': 'on' }), { url, raise: true }, '둘 다를 고른 사람: 탭과 앱 창')
+  assert.deepEqual(pageOf({ 'whosup-open-url-on': 'on', 'whosup-raise': 'on' }, tpl).clickPlan(appCard(LINKED)), { url: '', raise: true }, '구 서버도 both를 터미널로 마이그레이션한다')
   // 새 세션·이어서 열기도 탭을 잡아 두지 않는다
   const later = new Function(`${blockOf('weburl')}\n${blockOf('latertab')}; return { laterTabPlan, coreShowOf }`)()
   assert.deepEqual(later.laterTabPlan(appCard(LINKED), store({ ...tpl, 'whosup-open-url-on': 'off', 'whosup-open-url-app': 'on' })), { tab: false, raise: undefined })
   assert.equal(later.coreShowOf({ name: OTHER, app: APP, features: LINKED }, store({ ...tpl, 'whosup-open-url-on': 'off', 'whosup-open-url-app': 'on' })), 'app', '감지한 환경 줄: "누르면 그 앱 창이 앞으로 온다"')
+  const current = { ...tpl, 'whosup-core-target': 'app', 'whosup-core-app': 'ovis', 'whosup-web-available': 'on', 'whosup-open-url': 'http://127.0.0.1:48022/?pane={pane}' }
+  const ordinary = { runtime: 'herdr', ref: 'main/p1', desk: 'main', caps: ['web'] }
+  for (const saved of [{ 'whosup-open-url-on': 'on', 'whosup-raise': 'off' }, { 'whosup-open-url-on': 'on', 'whosup-raise': 'on' }]) {
+    const page = pageOf(saved, current)
+    assert.equal(Boolean(page.clickPlan(ordinary).pendingTab), saved['whosup-raise'] === 'off')
+    assert.equal(page.clickPlan(appCard(LINKED)).url, '')
+    assert.equal(page.clickPlan(appCard(LINKED)).raise, true)
+    assert.deepEqual(later.laterTabPlan(appCard(LINKED), page.lsGet), { tab: false, raise: true })
+    const terminal = pageOf(saved, { ...current, 'whosup-core-target': 'terminal' })
+    assert.equal(terminal.clickPlan(appCard(ON)).url, '')
+    assert.deepEqual(later.laterTabPlan(appCard(ON), terminal.lsGet), { tab: false, raise: true })
+  }
 })

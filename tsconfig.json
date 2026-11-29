@@ -11,5 +11,6 @@
     "strict": false,
     "skipLibCheck": true
   },
-  "include": ["src/**/*", "bin/**/*", "scripts/**/*"]
+  "include": ["src/**/*", "bin/**/*", "scripts/**/*"],
+  "exclude": ["src/board/vendor"]
 }

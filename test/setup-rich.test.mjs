@@ -105,8 +105,8 @@ test('rich 첫 실행 안내 · 60칸·80칸: 긴 "감지한 것"은 내어쓰�
     // 메뉴로 물은 것: 제목은 질문 문장, 접는 이름은 짧은 제목, 선택지 이름 아래 덧붙임 한 줄
     assert.deepEqual(s.calls.map((c) => c.title), [TEXT.en.uiAskClick, TEXT.en.uiAskApp, TEXT.en.uiAskCore, TEXT.en.uiAskCmd])
     assert.deepEqual(s.calls.map((c) => c.prefix), [TEXT.en.clickLabel, TEXT.en.appLabel, TEXT.en.chCore, TEXT.en.cmdLabel])
-    assert.deepEqual(s.calls[0].options.map((o) => o.label), ['terminal window', 'web terminal', 'both'])
-    assert.deepEqual(s.calls[1].options.at(-1), { label: 'auto', desc: [TEXT.en.autoNote] }, '"자동"은 뜻을 풀어 쓴 줄을 단다')
+    assert.deepEqual(s.calls[0].options.map((o) => o.label), ['terminal', 'web'])
+    assert.deepEqual(s.calls[1].options.at(-1), { label: 'auto', desc: [TEXT.en.chAutoNote('darwin')] }, '"자동"은 뜻을 풀어 쓴 줄을 단다')
     assert.deepEqual(s.calls.map((c) => [c.preset, c.secs, c.lang, c.lead]), [[1, 120, 'en', true], [1, 120, 'en', true], [1, 120, 'en', true], [1, 120, 'en', true]])
     assert.deepEqual(s.calls.map((c) => c.afterDigit), [false, true, false, false], '번호로 고른 바로 다음 질문만 먼저 오는 Enter를 버린다')
     // 번호(2) · 옮겨서 Enter(2)는 정한 값, 처음 가리킨 값에서 Enter는 감지 값 그대로(저장하지 않음)

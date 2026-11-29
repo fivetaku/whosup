@@ -629,3 +629,29 @@ test('화면 캐시는 지금 판의 세션 것만 남긴다(턴이 넘어갈 �
   assert.equal(coreKeys().length, 1)
   assert.match(coreKeys()[0], /:done:4$/)
 })
+
+test('세션 창 길: 그 세션의 코어에서 터미널을 새로 읽고, 화면 읽기·보내기·키만 보낸다', async () => {
+  reset()
+  fake.add(agentTerm('t1', 'blocked', { kind: 'question', labels: SPACE }))
+  fake.screens.set('t1', 'Which fruit?')
+  const p = await core.popupTerminal('whosuptest-unit/t1')
+  assert.deepEqual([p.core, p.address, p.t.created_ms, p.session.status, p.session.runtime_ref, p.session.fields.incarnation],
+    ['whosuptest-unit', 't1', fake.terminals.get('t1').created_ms, 'blocked', 'whosuptest-unit/t1', String(fake.terminals.get('t1').created_ms)])
+  assert.equal((await core.popupCall('whosuptest-unit/t1', 'terminal.read', { lines: 0 })).text, 'Which fruit?')
+  assert.deepEqual(fake.touched(), [['terminal.get', 't1'], ['terminal.read', 't1']])
+  fake.calls.length = 0
+  await assert.rejects(core.popupCall('whosuptest-unit/t1', 'terminal.kill'), { code: 'bad_request' })
+  await assert.rejects(core.popupCall('whosuptest-unit/t1', 'terminal.send', { text: 'x', terminal: 't9' }), (err) => err.kind === 'blocked')
+  await assert.rejects(core.popupTerminal('elsewhere/t1'), { code: 'core_unavailable' })
+  await assert.rejects(core.popupCall('elsewhere/t1', 'terminal.read'), { code: 'core_unavailable' })
+  assert.deepEqual(fake.touched(), [['terminal.send', 't1']])   // 주소는 ref 의 것으로만 간다(params 의 terminal 은 덮어쓴다)
+  assert.deepEqual(fake.written, [])
+  // 가짜 코어도 진짜처럼: 키는 막힌 프로그램에 들어가고, if 가 다르면 치지 않는다
+  await core.popupCall('whosuptest-unit/t1', 'terminal.keys', { keys: ['esc'] })
+  fake.set('t1', { status: { app: 'claude-code', state: 'idle' } })
+  await assert.rejects(core.popupCall('whosuptest-unit/t1', 'terminal.send', { text: 'x', if: 'working' }), (err) => err.kind === 'status_mismatch')
+  await core.popupCall('whosuptest-unit/t1', 'terminal.send', { text: 'hi', if: 'idle' })
+  fake.set('t1', { state: 'finished' })
+  await assert.rejects(core.popupCall('whosuptest-unit/t1', 'terminal.keys', { keys: ['enter'] }), (err) => err.kind === 'finished')
+  assert.deepEqual(fake.written, [{ terminal: 't1', keys: ['esc'] }, { terminal: 't1', text: 'hi' }])
+})

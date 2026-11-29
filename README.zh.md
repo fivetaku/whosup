@@ -167,7 +167,9 @@ browser  ◄──  http://127.0.0.1:4790  ◄──  board server  ◄───
 
 只有一个 Node 进程，无需构建。herdr 的启动钩子是一次性命令：herdr 启动时，它把 whosup 作为后台服务器启动后就结束。之后服务器会自己一直运行，herdr 不会监管或停止它；要停止它，请使用 `stop` 操作。会话状态来自 herdr 的代理检测（working / blocked / done / idle）；问题文本从会话屏幕上读取；最后一次请求取自 Claude Code 的对话记录（`~/.claude/projects` 或 `CLAUDE_PROJECTS_DIR`）。运行其他代理的会话不显示最后一次请求，resume 也会开始新对话。收集器还会监听 herdr 的事件：会话状态一变就立即收集，不用等下一次 3 秒收集，并马上通知已打开的看板标签页。收不到事件时，3 秒收集照常运行。
 
-**信任模型。** 服务器只监听 127.0.0.1，没有登录。来自其他网站、试图修改内容的浏览器请求会被拒绝（修改只接受从看板自身地址以 JSON 发送的请求），但同一台电脑上运行的任何程序都能调用它的 API，包括修改 `AGENT_CMD` 之类的设置——这是 whosup 在 resume 和 new session 时输入到会话里的命令。不要把端口暴露给其他人。对于 `Host` 头不是 `127.0.0.1`、`localhost` 或 `[::1]` 的请求，服务器一律返回 403 `local only`，所以转发公网主机名的隧道（Tailscale Serve、cloudflared、ngrok）根本打不开看板。要从你自己的另一台机器查看，请用保持 localhost 主机名的端口转发，例如 `ssh -L 4790:127.0.0.1:4790 <host>`，再打开 `http://localhost:4790`，并用 `WHOSUP_READONLY=1` 启动服务器。只读模式只阻止修改，不阻止查看：它不会列出主目录下的文件夹，但看板上的内容都看得到——会话提示中的文件夹路径、最后一次请求、问题原文——而且 `GET /api/settings` 仍会返回 `agent_cmd`。
+**信任模型。** 默认情况下，服务器只监听 127.0.0.1。whosup 没有登录或按用户授权。它拒绝其他网站发来的浏览器写入请求，但本机程序仍可使用本地 API 修改 `AGENT_CMD` 或向会话输入内容。请保持这个有操作权限的监听入口私有，不要通过代理或端口转发暴露它。直接访问 Tailscale 地址时经过认证的网络：由 Tailscale 身份和访问规则决定谁能连接，whosup 不做用户认证。只有与服务器节点同一 Tailscale 账号的设备可以操作看板，其他能连上的设备只能只读观察。只读不会隐藏会话路径、请求、问题、终端画面、聊天或设置（`GET /api/settings` 包含 `agent_cmd`）。
+
+设置 `WHOSUP_TAILSCALE=1` 后，服务器还会在本机的 Tailscale 地址上监听，除你自己的设备外只能查看。见[在 tailnet 上打开看板](#在-tailnet-上打开看板)。
 
 ---
 
@@ -179,26 +181,26 @@ browser  ◄──  http://127.0.0.1:4790  ◄──  board server  ◄───
 | 关注状态 | needs input · failed · finished · running · idle · empty |
 | 问题提取 | 权限框、文件夹信任确认和"A 还是 B？"类问题会原文显示 |
 | 跳转 | 点击 → `pane.focus`，在 macOS 上显示该 desk 的终端窗口会切到前台。终端应用会自动找到；如果没有窗口显示该 desk，就打开一个新窗口（Ghostty、Terminal）。macOS 权限：只要那个应用有窗口显示在屏幕上，点击就不需要任何权限，也不会弹出系统窗口。屏幕上没有它的窗口（最小化或隐藏）时，先重新打开那个应用，这同样不需要权限，最小化的窗口会恢复（没有权限时无法知道哪个窗口被最小化了，所以同一个应用的另一个窗口显示在屏幕上时，最小化的窗口保持原样）。只有这样仍然没有窗口出现时，以及使用分屏时，才会用到辅助功能和自动化（System Events）权限，macOS 可能在那时询问。缺少权限或拒绝过时，看板会显示一行提示（和红色的 *disconnected* 标记不同）：点开可以看到哪些功能用不了、在哪里打开（系统设置 → 隐私与安全性 → 辅助功能，或 自动化 → System Events；对象是启动 whosup 的那个应用，提示里会写出它的名字），以及打开后需要重启 whosup。已经给过这两项权限的人，一切照旧 |
-| 会话打开的位置 | **settings** → *Sessions open in*：terminal window（默认）、web terminal 或 both。选择保存在服务器上，作为所有浏览器的默认值；勾选 *only in this browser* 后只对当前浏览器生效。web terminal 会在 herdr 的网页终端里用新标签页打开该会话，地址中的 `{session}` 和 `{pane}` 会被替换，每个 desk 可以单独填写地址（网页终端通常每个 desk 各有一个服务器和端口）；你填写的地址只保存在当前浏览器里。Herdr 应用的 desk 只有在填写了自己的地址时才会在网页中打开。标签页按 desk 复用，因此会与打开它的看板保持关联：请只填写你信任的网页终端地址。从其他设备使用看板时请选它。只读模式下不可用（只读会拦住所有点击） |
-| Herdr 应用的终端 | 本机上如果 herdr-core（Herdr 桌面应用的终端）正在运行，它的每个终端也会成为一个会话：应用的每个空间是一个 desk，状态和提问文字以核心报告的为准。点击会跳到 Herdr 应用里的那个会话并把应用带到前台；应用没有打开时，会在终端窗口中打开该会话（`hc attach`）。**settings** → *Herdr app sessions open in* 选 terminal window（或 `WHOSUP_CORE_TARGET=terminal`）时，即使应用开着也总是在终端窗口中用 `hc attach` 打开。关闭、继续、新会话以及整个 desk 的关闭和开启与 herdr 的 desk 相同。无需配置，whosup 也不会启动未运行的核心。核心不会报告的信任文件夹提示会从屏幕读取，并显示为等待输入；除此之外不会根据屏幕内容猜测状态 |
-| 其他应用的会话 | 运行自己 herdr-core 的桌面应用（如 Ovis 桌面应用）会被自动检测找到，它的会话也会显示在看板上。应用运行期间，可以在看板上新建会话、关闭和继续。已安装的应用认识 `ovis://` 链接时（带这个链接的 Ovis 版本，尚未发布），点击会通过这个链接在应用窗口里显示那个会话；否则在浏览器标签页里打开那个会话，应用窗口保持原样，因为无法从外部告诉应用要显示哪个会话。见 [运行自己核心的应用](#运行自己核心的应用) |
+| 会话打开的位置 | herdr 会话可在终端或网页中打开。只有检测到该桌面的 Ovis 才能选网页；Ovis 下线时改用所选终端。这些选项只对本地访问生效。远程访问时，herdr 卡片会在看板内打开。 |
+| Herdr 应用的终端 | herdr-core 可在终端（`hc attach`）或应用中打开。选择应用后可选 Herdr 或 Ovis。此选项不会将会话移至其他核心。 |
+| 其他应用的会话 | 为 Ovis 自己的核心选择 Ovis 应用时，会优先使用应用链接；不支持链接时，会在浏览器标签页打开会话网址。实测 macOS 上的 Ovis 0.5.4 没有 `ovis://` 处理程序。 |
 | resume | 会话自己的对话，否则是该文件夹下没有在其他会话运行的最新对话 → `AGENT_CMD --resume`；点击前看板会显示是哪一段。仅支持 Claude Code 对话，其他代理会重新开始 |
-| new session | 选择 desk 和文件夹，运行你的代理命令 |
+| new session | 选择 desk 和文件夹，运行你的代理命令 命令输入框以占位文字显示已保存的命令。留空即可沿用；输入其他命令只会覆盖本次 `POST /api/new`，不会修改设置。 |
 | desk（可选） | 在 `desks.json` 中按显示器声明 desk 和会话；`desks-apply` 操作只补齐缺失的部分，可重复执行 |
 | 多语言 | 默认 English，한국어 用 first-run setup 和 **settings** 里的 EN / 한 按钮或 `?lang=ko` 选择。选择按浏览器分别保存 |
 | 主题 | auto / light / dark（顶栏按钮，`?theme=`），参考 IDE 配色调研而来 |
-| 只读模式 | `WHOSUP_READONLY=1` 会隐藏操作按钮和 **+ new session**，阻止点击、Enter、1–9、`n`、点击提醒和修改设置（设置中只显示语言选择），也不列出文件夹。只阻止修改，不阻止查看——见信任模型 |
+| 只读模式 | `WHOSUP_READONLY=1` 阻止通过点击在原生终端、应用或网页终端标签页中打开会话，也阻止修改、写入设置和列出文件夹。开启 **Open in board** 后，仍可点击 herdr 或 herdr-core 会话打开实验性窗口，查看画面、状态、Claude Code 聊天和命令列表。Live 连接、文件建议、输入、上传和语音均被拒绝。只读不会隐藏内容——见信任模型 |
 | seen = 推迟 | 等待中会话的 **seen** 只隐藏 30 分钟，**unsee** 立即恢复 |
 | 固定 | 固定的会话不受排序影响，放在所有 desk 上方的固定行 |
 | stash 与 recently closed | 收起空闲会话；关闭的会话在 **recently closed** 保留 7 天，收起的会话保留到你恢复为止；收起的会话重新开始工作时会自动回来 |
-| 同一顺序 | next 一行、Enter、1–9、提醒和搁置排序使用同一顺序：失败 → 需要输入 → 已完成，等待久的在前 |
+| 下一个会话 | 依次处理失败、需要输入、已完成的会话，同一状态下等待最久的优先。最后才是能接收新指令的空闲代理，空闲最久的优先。空闲本身不会触发提醒。 |
 | 键盘 | `n`（韩文键盘布局下为 `ㅜ`）打开 new session · Tab 在会话间移动，Enter 或 Space 打开获得焦点的会话 · 没有会话获得焦点时 Enter 跳到 next 会话，面板打开时为保存或打开 · 1–9 跳到对应编号的会话 · Esc 关闭面板。在输入框中输入时忽略 `n` 和 1–9 |
 | 重复提醒 | 未处理的会话每 15 分钟再提醒一次，最多 4 次；处理后关闭提醒 |
 | macOS 提醒（可选） | 即使标签页关闭，服务器也可发送 macOS 通知——默认关闭 |
 | 分屏（可选，macOS） | 点击会话时把看板放在屏幕左侧、终端占据其余部分（`split_pct`）。默认关闭，需要辅助功能和自动化权限（见 *跳转*） |
 | 如实的状态 | 顶栏显示最后采集时间，采集停止时显示 *disconnected*，herdr 无法确认的 desk 中的会话会保留并标记 *unreachable* |
-| first-run setup | 第一次打开看板时出现一次（安装时已在终端里完成过就不会出现）：显示检测到的环境（只要找到了一个能运行会话的地方，就不列出没找到的项；**settings** 里全部列出），并为每一项列出检测到的选项，预先选好当前会用的值。*Sessions open in*：terminal window、web terminal 或 both，只有检测到与 desk 对应的网页终端（ovis 等）时才出现（否则只能选 terminal window。first-run setup 不显示只有一个选项的项，**settings** 里仍然显示）；*Terminal app*：检测到的应用（当前显示 herdr 的应用、已安装的应用）和 auto，只有存在运行中的 herdr desk 时才出现；*Herdr app sessions open in*：Herdr app 或 terminal window，只有检测到 Herdr 应用（`herdr-app` 命令或它的核心）时才出现；每个运行自己核心的应用会多出一行 `Sessions of <app> show on the board too. A click opens the session in a browser tab.`（**settings** 的检测到的环境里也有）；*Command to run in a new session*：检测到的代理（claude、codex）。点击 **start with these** 后，只有你亲自选过的行会作为你设定的值保存到服务器的设置里，之后自动检测不会再改动；没动过的行不保存，继续跟随自动检测；已经在设置或环境变量里设定的项，不动就保持原样。顶部的 EN / 한 按钮切换看板语言。用 ✕ 或 Esc 关掉也算完成（不保存任何值），不会再自行弹出。确认之前，看板最多每 5 秒重新检测一次，所以比 whosup 晚启动的网页终端也会出现在选项里。可在 **settings** 里再次打开 |
-| 设置 | 顶栏 **settings**：推迟时长、重复提醒间隔与次数、判定关闭的标准、断开警告、recently closed 保留天数、搁置标记天数、macOS 提醒、unreachable 判定时间、分屏、代理命令、会话打开的位置（保存在服务器上，可只对当前浏览器另设）、Herdr 应用会话打开的位置、终端应用（按钮列出检测到的应用）。**re-detect** 按钮无需重启即可重新检查运行环境，不会改动你设定的值；**open first-run setup again** 可再次打开 first-run setup。只读模式下只显示语言选择 |
+| first-run setup | 首次设置显示检测到的选项，可在设置中再次打开。 |
+| 设置 | 在「连接」中按引擎选择会话打开的位置，在「新会话」中设置启动命令，在「通知」中调整提醒。「高级」包含时间设置、Windows shell 和仅对当前浏览器生效的选项。 |
 
 ### 插件操作
 
@@ -215,6 +217,70 @@ browser  ◄──  http://127.0.0.1:4790  ◄──  board server  ◄───
 
 ---
 
+## 实验性的看板内会话窗口
+
+**给可编程小键盘分配三个键。** 在可写的看板（本地，或通过 tailnet 进来的所有者）上使用会话窗口时，把焦点放在看板或会话窗口。这些不是全局快捷键，尚未验证具体小键盘型号的兼容性。
+
+1. **下一个：** macOS 按 `Option+]`，其他系统按 `Alt+]`。发送成功后，想切换时再按一次。如果没有发送任何内容，且输入框为空，切换时会跳过当前会话 30 分钟。状态改变或有新事件时，它可以提前回到候选列表。有草稿、正在录音、正在用输入法组字或正在发送时，不会切换窗口。
+2. **麦克风：** 在会话窗口中按住 `Option+[` 或 `Alt+[` 说话。松开后会直接发送识别出的文字。没有宏键盘时，在输入框为空时按住 `Space` 即可：按下立即开始收音，松开即发送，短于 0.4 秒的按压会被忽略。想先检查文字时，短按该键（或点击麦克风）保持录音，再按一次把文字填入输入框。听写需要麦克风权限，以及本地语音识别引擎或浏览器的语音识别功能。浏览器只在 HTTPS 地址或看板电脑的 localhost 上开放麦克风：在 `http://` 的 tailnet 地址上，空输入框里的 `Space` 只是空格，`Option+[` 或麦克风按钮会提示只能在 HTTPS 地址上使用；如果配置了所有者用的 Tailscale Serve，会提示应打开的那个 HTTPS 地址。
+3. **发送：** 核对文字后，在输入框中按 `Enter`。只有会话允许输入时才能发送。录音时按 `Enter` 会结束录音并直接发送识别出的文字，不会停下来让你核对；要取消录音，请按 `Esc`。
+
+默认关闭。点页面顶部的 **Open in board** 按钮（关闭时显示终端 `>_`，开启时显示看板内窗口图标），只在这个浏览器里开启，再点一次就关闭。开启后，点击会话不会跳到终端，而是在看板里打开这个会话的窗口。远程看板没有这个按钮，点击会话总是打开会话窗口。这是实验功能，以后可能改动，也可能移除。它会向真实的终端输入内容，请先读完下面的限制。
+
+开启 **Open in board** 后，终端 herdr desk 和 herdr-core 会话（Ovis 和 Herdr 桌面应用）都会在看板内打开。窗口有聊天标签页和终端标签页，没有可读聊天记录的会话会在终端标签页打开。应用会话的聊天输入框把非空文本连同 Enter 一次发送（不会只输入文字而不按 Enter）。这要求核心报告的代理状态为 `idle`、`working` 或 `done`。`idle` 和 `working` 只有在状态保持不变时核心才会输入；`done` 没有这个条件，但核心不会向自报阻塞的程序输入。自己报告状态的代理（例如 OMO）不需要 Claude 的输入界面，它们的阻塞报告会停止输入。Esc 和 Ctrl+C 可以从任何可写连接发送。
+
+屏幕上显示 Claude Code 的普通问题时，窗口会把它的选项显示成按钮。应用（herdr-core）会话也可以，Claude Code 的多问题表单（问题上方有一行标签页）也可以。会打开自由输入框的选项（Type something）不会显示成按钮。附件（＋ 按钮、粘贴、拖放）在应用会话中也能用：应用会话会把包括图片在内的所有文件路径加到消息末尾，连同 Enter 一次发送，代理会读取该路径下的文件。在 herdr desk 上，图片会单独粘贴。
+
+会话在等待提问或确认（包括权限确认）时，**Answer in terminal** 按钮会把窗口切换到终端标签页。终端标签页就是真实终端：在那里敲的键和按键行的键会直接进入终端，不做屏幕检查。请看着屏幕回答。
+
+回答按钮和聊天输入是先读屏幕、再按键，所以两者之间屏幕仍可能变化。在应用会话上，有人正在应用里输入时，核心还可能把按键暂时留住。这些检查能缩小这个空档，但不能消除它。只要是 Claude Code 会话，模型、effort、权限模式和 ultracode 切换在应用会话上也能用：命令（`/model`、`/effort`）只在屏幕与最初看到的一致且会话空闲时，通过一次核心请求粘贴并回车；选择界面里的按键也只在屏幕仍是选中该键时的那一屏时才逐个发送。
+
+#### 终端标签页
+
+- **真实终端。** 在可写连接（本地和远程所有者）上，终端标签页用 xterm.js attach 到会话的终端，原样绘制字节，并原样发送你敲的键。herdr desk 和应用会话都可以。attach 需要看板电脑上有 `python3`，在 Windows 上会被拒绝。只读查看、只读连接以及 attach 失败时，改为反复读取屏幕显示。
+- **窗口尺寸。** 一 attach，真实终端就采用窗口的行数和列数（与 Paseo、Ovis 相同），显示同一会话的应用窗口也随之改变。字号按窗口宽度挑选，让 80 列放得下，范围在 10 到 14 px 之间。关闭窗口或停止看板（SIGTERM、SIGINT）时，会把窗口占用的尺寸还原。
+- **接管。** herdr desk 的终端一次只接受一个界面。另一个界面（包括其他设备）打开同一会话的终端标签页时，先 attach 的界面会显示“Another screen took this terminal”并改为读取屏幕；点 **Take back** 可重新 attach。应用（herdr-core）会话允许多个界面同时 attach，所以不会被接管。
+- **按键行。** 终端下方始终有 13 个键，桌面端也一样：Esc、Tab、Ctrl、↑、Shift、键盘、麦克风、Alt、Paste、←、↓、→、Enter。Ctrl、Alt 和 Shift 按下后保持锁定，作用于下一个键后自动解除。键盘键用于打开和收起手机键盘。**Paste** 读取剪贴板并粘贴；在读不了剪贴板的界面（例如 `http://` 的 tailnet 地址），会弹出粘贴框，按发送后把文字贴到终端。
+- **手机输入行。** 在手机（触屏）上，终端下方有一行输入框，手机键盘在这里完成组字。按发送（Enter）会把文字粘贴到终端并按 Enter。锁定 Ctrl、Alt 或 Shift 时恰好发送一个字符，会作为组合键（例如 Ctrl+C）发送，不带 Enter。终端 attach 之前发送的文字会保留在输入行里并给出提示。
+- **与其他面板并存。** 首次运行指南显示时不会打开会话窗口。会话窗口开着时不显示指南，而是提示先关闭窗口；自动弹出的指南会在下次打开看板时再出现。桌面宽度下，设置和新建会话面板会在打开的窗口旁边的看板区域打开，不会盖住窗口。在窗口铺满整个看板的宽度（手机等）下，它们会盖在窗口上面打开。
+
+#### 输入细节
+
+聊天解析、统计标签、回答按钮、模型、effort 和权限模式控制专用于 Claude Code（包括应用会话）。其他提供方的会话可以使用终端标签页，但其提示界面和输入兼容性尚未验证；输入被拒绝时请使用终端标签页或原生终端。
+- **聊天标签页能发送什么。** 在可写连接（本地或远程所有者）上，聊天标签页的文本和普通按键要求会话处于空闲、完成或工作状态，且显示可识别的输入界面。Esc 和 Ctrl+C 在确认 pane 存在后会跳过提示状态检查，但不能绕过远程只读和只读限制。在终端标签页里敲的键不经过这项检查。
+- **信任、权限和计划确认没有回答按钮。** 遇到信任文件夹的提示、权限框、计划审批，或者 whosup 判断不了类型的选择界面，窗口不显示回答按钮，并禁止输入文本。请用 **Answer in terminal** 回答，或者使用 **Open native terminal**；后者只出现在看板电脑上打开的界面里。
+- **只回答普通问题，而且只回答眼下这一个。** 回答按钮只为刚从屏幕上读到的普通选择题出现。每个按钮都绑定在那个问题和那一屏内容上。点击时两者只要有一个变了，就什么都不发送。窗口会显示新的状态，你重新选一次。旧的点击不会被重新发送。应用会话也一样。
+- **不是一步完成的。** herdr 没有办法把“检查屏幕”和“输入”合成一步。whosup 会在回答按钮和聊天输入每次发送按键前重新读取会话，但这中间终端仍可能变化，比如代理已经往下走了，或者有人在真实终端里敲了键。这些检查只能降低按键落到错误提示上的可能，不能消除。不要把这个窗口当成安全边界；按错代价高的操作请在终端里做。
+
+#### 送达与隐私
+
+- **发送失败。** 被拒绝或失败的发送，草稿会留在输入框里。
+- **送达保证的范围。** 带标识符的弹窗操作仅在同一服务器进程、同一数据库对象和同一目标内，复用正在处理或完成后五分钟内的结果。每个数据库最多保留 1,024 个请求，满额后拒绝新请求。这不是持久的 exactly-once 送达保证：重启、更换数据库或结果过期后保护即结束，不带请求标识符的客户端也不受保护。响应丢失时，输入仍可能已经送达。再次发送前请查看原终端；主动执行的新操作会获得新标识符。
+- **会记录什么。** 接受的输入会尝试在本机 whosup 数据库中保存 `owner_input` 事件：文本保留前 500 个 JavaScript 字符串单位，按键和控制项保留名称，回答保留问题标识以及选项或取消。保护检查拒绝的输入只记录操作类型和原因，并非所有失败请求都有记录。保存失败不会撤销已经发送的输入。事件不会自动过期，看板也没有事件历史查看器；`/api/events` 发送变更通知而非这些数据行。有权访问数据库的程序可以读取记录。输入的文本也可能出现在只读用户可见的终端画面或聊天中，接收输入的代理还可能将其发送给服务提供方。附件存放在每个用户的临时目录中，旧日期目录会在后续上传时清理，并不保证恰好七天后删除。在终端标签页里敲的内容不会被记录：每个 attach 的流只添加一条 `owner_input` 事件（kind `terminal`），记录传过去的字节数。
+- **语音输入（本地，可选）。** 服务器调用本地可执行程序转写。优先采用已存在的 `WHOSUP_STT_BIN` 路径，否则依次查找 `mlx_whisper` 和 `whisper`。指定路径名称含 `mlx` 时归为 MLX，否则归为 Whisper。`WHOSUP_STT_MODEL` 可替换默认模型（MLX 为 `mlx-community/whisper-large-v3-turbo`，Whisper 为 `turbo`）。无论成功或失败，都会尝试删除临时录音目录。找不到引擎时，界面可以使用 `SpeechRecognition` 或 `webkitSpeechRecognition`，浏览器服务可能在远程处理音频。本次文档更新没有运行任何 STT 引擎或浏览器语音服务，因此不保证平台兼容性或离线处理。远程只读和只读连接不能使用语音输入；远程所有者可以在 HTTPS 地址（Tailscale Serve）上使用。使用 MLX 时，开始录音就会同时启动一个预先加载模型的 Python 进程，停止说话后立刻转写。该进程处理完一段录音就退出（闲置 5 分钟也会退出）。每段录音只有一次 90 秒的转写时限：该进程无响应地退出时，会在剩余时间内改用可执行程序转写；时限用完，这段录音就失败。
+- **平台。** 终端标签页的 attach 需要 `python3`，代码明确在 Windows 上拒绝此功能。STT 查找使用 POSIX 路径规则，Windows 上的附件和语音行为未经验证。远程只读和只读连接只读取屏幕，从不 attach；远程所有者和本地一样 attach。
+
+输入被接受与审计记录保存成功是两个不同的结果。已接受的输入返回 `audit.ok=false` 时，本地界面会提示输入已接受但记录无法保存，即使弹窗关闭，提示也会保留。该输入不会恢复为未发送草稿。拒绝仍显示拒绝原因。弹窗不会自动重试，防重复机制也不跨服务器进程共享。
+
+普通问题的回答事件还会保存服务器提供的 `confirmed` 结果，而不采用客户端的声明：`true` 表示服务器在最新状态检查后发送了 Enter；`false` 表示已发送选项或取消，但没有发送该 Enter。两者都不能证明代理已收到或处理输入。`source: 'owner'` 只是本地 API 操作的分类，不是个人身份认证。终端发送和事件保存不是原子操作，数据库故障可能导致审计行完全未保存。
+
+### 在 tailnet 上打开看板
+
+`WHOSUP_TAILSCALE` 默认不设置，看板只监听 127.0.0.1。在 `.env` 里写上 `WHOSUP_TAILSCALE=1` 并重新启动后，看板还会在本机的 Tailscale IPv4 地址上用同一个端口监听。它不会绑定 0.0.0.0、局域网地址或公网地址。Host 检查允许 localhost 名称和地址；启用 tailnet 后，也允许 tailnet 对端使用本机的 tailnet 地址或 MagicDNS 名称访问。远程连接即使用 localhost Host 也得不到本地写入权限：该权限还依据套接字两端地址及转发头判定，而非仅依据 Host。Tailscale 没有运行时，看板只在 127.0.0.1 上启动，并把原因写进日志。
+
+用你自己的设备直接连接 tailnet 地址时，用法与本地看板相同（见下方所有者部分）。whosup 会向本机的 Tailscale 客户端（`tailscale whois`）查询连入的 tailnet 地址属于谁，每个地址最多 30 秒重新确认一次。该设备必须未打标签，且与这个未打标签的服务器节点属于同一登录账号。其他人的设备、打了标签的节点或查询出错时一律只能查看；设置 `WHOSUP_READONLY=1` 时所有人都只能查看。只读连接能看看板，在会话窗口里还能看到屏幕读取、会话状态、Claude Code 对话和命令列表。Live 视图、文件名建议、文字、按键、回答、上传和语音请求都会被拒绝，也改不了设置和看板上的任何东西。
+
+开启之前：
+
+- **没有登录。** 凡是 tailnet 访问规则允许连到这台机器的设备和用户，都能读到看板、设置、终端屏幕和对话记录。只有你账号下未打标签的设备才有输入权限；用你的账号登录的服务器或虚拟机也算在内，不应操作看板的设备请打上标签或收紧访问规则。
+- **不要在 127.0.0.1 的监听前面放反向代理或隧道。** 有权限的正是这个本地监听：从本机发来、`Host` 是 localhost、又不带转发头的请求，会被当成坐在这台电脑前的你，拥有全部输入权限。会改写 `Host` 并去掉这些头的代理，等于把这份权限交给所有能访问代理的人。
+
+**仅供所有者的远程操作（可选）。** 直接连接 tailnet 地址时，你自己的设备已经以所有者身份操作。Tailscale Serve 是另一条路径：通过 HTTPS 提供同样的所有者权限，且无需开启直接监听。为私有 Tailscale Serve 配置独立的回环端口 `WHOSUP_OWNER_SERVE_PORT`，不要使用公共 Funnel。浏览器只打开 `WHOSUP_OWNER_SERVE_ORIGIN` 的根地址。`WHOSUP_OWNER_SERVE_KEY` 仅用于 Serve 的内部转发路径，不要放入链接或日志。经验证属于未打标签的服务器节点的所有者，可以像坐在这台电脑前一样操作：在看板内窗口打开 herdr 和 herdr-core 会话，在任意 desk 的主目录下文件夹中用已保存或自行输入的命令新建会话，发送包括 `/` 命令和 `!` 行在内的文本，附加文件和图片，使用终端按键、模型・effort・权限模式・ultracode 切换、语音输入、终端标签页和 **Next** 按钮（Option/Alt+]），标记、置顶、收起、关闭和恢复会话，启动和停止 desk，以及修改设置。只有作用于服务器电脑自身屏幕的操作除外：远程操作不会把那台电脑上的窗口调到前台，也不能远程启动 Ovis 应用。终端标签页一 attach，真实终端就采用该窗口（手机上就是手机）的尺寸，窗口关闭后恢复原尺寸。herdr desk 一次只接受一个界面，所以在另一台设备上打开同一会话的终端标签页，会从之前的界面接管。`WHOSUP_READONLY=1` 总是优先。[完整配置](README.md#owner-only-work-through-tailscale-serve-opt-in)。
+
+浏览器只在 HTTPS 或本机 `127.0.0.1` 上开放麦克风和剪贴板。在 `http://` 的 tailnet 地址上，语音输入不可用，面板会改为显示应打开的 Serve HTTPS 地址；**Paste** 键会弹出一个粘贴框，发送后把文字贴到终端。浏览器通知同样只能在 HTTPS 或看板电脑的 localhost 上开启：在 `http://` 地址上，铃铛按钮和设置会说明原因。macOS 通知无论看板标签页是否打开，都会在看板电脑上弹出。在手机上，终端标签页会在终端下方加一行输入框：手机键盘在这里完成组字（中文、日文、韩文等），按 **Enter** 发送到终端。锁定 Ctrl、Alt 或 Shift 后只发送一个字符时，会作为组合键发送，不带 Enter。
+
+---
+
 ## 设置
 
 在插件配置目录（`herdr plugin config-dir fivetaku.whosup`；在 herdr 之外运行时为 `~/.config/whosup`）下的 `.env` 里写入 `KEY=value` 行。这个文件只在 `start` 启动服务器时读取，所以修改后要先运行 `stop` 操作，再运行 `start`。这里写的值优先于自动检测，设置里的值又优先于两者（见[值的来源与自动检测](#值的来源与自动检测)）。`desks-apply` 操作不读取 `.env`，代理命令取自 `desks.json` 里的 `agent_cmd`。
@@ -224,20 +290,26 @@ browser  ◄──  http://127.0.0.1:4790  ◄──  board server  ◄───
 | `PORT` | 4790 | 端口被占用时使用下一个空闲端口 |
 | `OPEN_BROWSER` | 1 | 看板启动时（herdr 启动时、安装刚结束时）打开一次浏览器标签页 |
 | `AGENT_CMD` | claude | resume 和 new session 使用的命令，如果你有包装脚本，就填在这里；**settings** 中改的值优先 |
-| `FRONT_APP` | 自动 | 跳转时要切到前台的 macOS 终端应用，例如 `Ghostty`。未设置时由自动检测选择（[规则表](#值的来源与自动检测)中的 L4 通道）；没有窗口时用 Terminal 打开新窗口。在 Windows 上：留空 = 自动（有 Windows Terminal 就用它，否则 PowerShell 窗口）、`PowerShell`、`Windows Terminal` 或 `off`（任何值都接受）。在 **settings** 里修改后无需重启即可生效 |
+| `FRONT_APP` | 自动 | 终端窗口宿主 (macOS / Windows). |
 | `STALE_DAYS`（或 `WHOSUP_STALE_DAYS`） | 3 | 会话多少天没有动静后标记为可收起 |
 | `WHOSUP_READONLY` | 0 | 设为 1 即只读：不能修改，也不列出文件夹 |
-| `WHOSUP_SEEN_SNOOZE_MIN` · `WHOSUP_RENOTIFY_MIN` · `WHOSUP_RENOTIFY_MAX` · `WHOSUP_GONE_MISSES` · `WHOSUP_STALE_COLLECT_SEC` · `WHOSUP_CLOSED_KEEP_DAYS` · `WHOSUP_OS_NOTIFY` · `WHOSUP_UNREACHABLE_TTL_H` · `WHOSUP_SPLIT_PCT` | 30 · 15 · 4 · 3 · 30 · 7 · 0 · 24 · 0 | 初始值；顶栏 **settings** 中改的值在这台电脑上优先 |
+| `WHOSUP_TAILSCALE` | 关闭 | 设为 `1`（或 `on`、`true`、`yes`）时，也在本机的 Tailscale 地址上打开看板：你自己的设备以所有者身份操作，其他设备只能查看。见[在 tailnet 上打开看板](#在-tailnet-上打开看板) |
+| `WHOSUP_STT_BIN` · `WHOSUP_STT_MODEL` | 自动 · 按引擎 | [实验性的看板内会话窗口](#实验性的看板内会话窗口)的语音输入：`mlx_whisper` 或 `whisper` 的路径，以及使用的模型 |
+| `WHOSUP_SEEN_SNOOZE_MIN` · `WHOSUP_RENOTIFY_MIN` · `WHOSUP_RENOTIFY_MAX` · `WHOSUP_GONE_MISSES` · `WHOSUP_STALE_COLLECT_SEC` · `WHOSUP_CLOSED_KEEP_DAYS` · `WHOSUP_OS_NOTIFY` · `WHOSUP_UNREACHABLE_TTL_H` · `WHOSUP_SPLIT_PCT`  |  30 · 15 · 4 · 3 · 30 · 7 · 0 · 24 · 0 | 仅限环境变量: `WHOSUP_GONE_MISSES`, `WHOSUP_STALE_COLLECT_SEC`, `WHOSUP_UNREACHABLE_TTL_H`. |
 | `WHOSUP_INTERVAL` | 3 | 采集间隔（秒） |
 | `CLAUDE_PROJECTS_DIR` | `~/.claude/projects` | resume 和最后一次请求查找 Claude Code 对话的目录 |
 | `HERDR_BIN_PATH`（或 `HERDR_BIN`） | 自动 | herdr 可执行文件路径；未设置时依次查找 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`PATH` |
 | `WHOSUP_RUNTIMES` | auto | 读取对象：`auto`（herdr 的 desk 和 herdr-core 的终端，有哪个读哪个）、`herdr` 或 `herdr-core` |
 | `HC_SOCKET` · `HC_SESSION` | 自动 · `default` | 只读取一个 herdr-core 核心：它的套接字，或它的名称（套接字只从该核心的 `core.lock` 读取，遵循 `XDG_STATE_HOME`）。设置了其中任何一个，`WHOSUP_CORES` 和自动检测都不会再添加其他核心。不符合核心名称规则（见 `WHOSUP_CORES`）的 `HC_SESSION` 会被忽略，视为没有设置 |
 | `WHOSUP_CORES` | 自动 | 除 Herdr 应用的核心（`default`）之外还要读取的 herdr-core 核心：逗号分隔的核心名称、`all`（留下 `core.lock` 且套接字存在的所有核心）或 `none`（只读 Herdr 应用的核心）。未设置时，自动检测会添加[运行自己核心的应用](#运行自己核心的应用)的核心。核心名称由字母、数字、`.`、`_`、`-` 组成，最多 80 个字符，不接受 `.` 和 `..`。两个名称指向同一个套接字时，该核心只读取一次，用第一个名称 |
-| `WHOSUP_CLICK_TARGET` | terminal | 会话打开的位置：`terminal`、`web` 或 `both`。在 first-run setup 或 **settings** 的 *Sessions open in* 里选的值优先，并保存在服务器上作为所有浏览器的默认值；勾选 *only in this browser* 后只在该浏览器里覆盖 |
-| `WHOSUP_CORE_TARGET` | app | Herdr 应用会话打开的位置：`app` 或 `terminal`。`terminal` 时即使应用开着，也总是在终端窗口中用 `hc attach` 打开；在 first-run setup 或 **settings** 的 *Herdr app sessions open in* 里选的值优先 |
+| `WHOSUP_CLICK_TARGET` | terminal | 仅用于 herdr：`terminal` / `web`。旧值 `both` 按 `terminal` 读取。 |
+| `WHOSUP_CORE_TARGET` | app | `terminal` / `app`. herdr-core 可在终端（`hc attach`）或应用中打开。选择应用后可选 Herdr 或 Ovis。此选项不会将会话移至其他核心。 |
+| `WHOSUP_CORE_APP` | 自动 | `herdr` / `ovis`. 选择应用路由时优先使用的应用。留空则按会话所属核心决定。 如果所选应用不使用会话所属的核心，就在连接到该核心的终端中打开。 |
+| `WHOSUP_WIN_SHELL` | `auto` | Windows 终端窗口使用的 shell: `auto` / `powershell` / `pwsh`. |
 | `WHOSUP_DESK_RESUME` | on | 启动 desk 时是否恢复停止前在运行的对话：`on`（总是）、`ask`（每次启动时看板会询问）、`off`（不恢复）；在 **settings** 的 *Resume conversations when a desk starts* 里选的值优先 |
 | `HERDR_APP_BIN` · `HERDR_APP_NAME` · `HC_BIN` | `herdr-app` · `Herdr` · `hc` | Herdr 应用的命令（跳转、新标签页、关闭空间）、macOS 上要带到前台的应用名，以及在终端窗口中打开 herdr-core 终端所用的命令。应用名按 `HERDR_APP_NAME` > 自动检测找到的名称 > `Herdr` 的顺序取用。`HERDR_APP_NAME` 只用于 Herdr 应用，不用于[其他应用的核心](#运行自己核心的应用) |
+
+隔离测试不能只换端口。请使用临时主目录、空的 `WHOSUP_STATE_DIR`、`HERDR_PLUGIN_STATE_DIR` 和 `HERDR_PLUGIN_CONFIG_DIR`、独立端口和浏览器配置，以及测试专用的桌面和套接字。关闭 tailnet 和自动打开浏览器，不要连接实际使用的数据库或引擎。 如已设置 `WHOSUP_DB`，请将其指向临时状态目录内的文件，并设置 `WHOSUP_TAILSCALE=0` 和 `OPEN_BROWSER=0`。
 
 ### desk（可选）
 
@@ -337,13 +409,10 @@ whosup autostart off
 有些桌面应用会运行自己的 herdr-core，与 Herdr 应用的核心分开。Ovis 桌面应用就是其中之一。whosup 会自己找到这类应用（自动检测，L7 通道），把它的会话放在单独的 desk 里显示在看板上，无需配置。
 
 - **应用运行期间，可以在看板上新建会话、关闭和继续。** whosup 请那个应用自己的本地服务器（`127.0.0.1`）来做，不读取也不使用令牌。新会话会作为你选的 desk 里的标签页打开，或作为那个应用里的新 desk 打开，whosup 再把代理命令输入进去。这些会话不支持 desk 的开关。
-- **应用认识 `ovis://` 链接时，点击会在应用窗口里显示那个会话。** 这需要带 `ovis://open` 链接的 Ovis 版本（尚未发布，已发布的 0.5.3 没有）。whosup 会自己检查已安装的应用（macOS 看该应用的 `Info.plist`，Linux 看 `x-scheme-handler/ovis` 的处理程序，Windows 看 `HKCU\Software\Classes\ovis`），并用系统的打开命令（`open`、`xdg-open`、`start`）打开 `ovis://open?pane=<会话>&view=terminal`：点击会话时，以及在看板上刚新建的会话，应用窗口都会切到前台并选中那个会话。链接打不开时，改为打开该会话的浏览器标签页。用了哪种方式会写在返回结果里（`opened`：`app_link` 或 `browser`）。
-- **否则，点击会在浏览器标签页里打开那个会话，应用窗口保持原样。** 无法从外部告诉应用要显示哪个会话，所以 whosup 改为打开该会话在应用本地服务器上的地址（`http://127.0.0.1:<端口>/?pane=…`），并且不把应用窗口切到前台（切到前台会让显示着别的会话的窗口盖住刚打开的标签页）。只要你没有亲自设定过 *Sessions open in*，就会打开这个标签页；设定过之后（在 settings、first-run setup 里，或用 `WHOSUP_CLICK_TARGET`），点击就按你的选择来。选了 terminal window 时，应用窗口会切到前台，请在窗口里自己选会话。
-- **应用没在运行时**，whosup 不会启动它。只要应用的核心还在运行，它的会话就留在看板上：可以查看，点击时看板会提示应用没在运行，不碰任何窗口。新会话和继续会提示先启动应用；关闭仍然可用（在核心里结束那个终端）。启动应用后再点一次。如果核心也停了，这些会话会标为 *unreachable*，过了 **settings** 里的 unreachable 判定时间（默认 24 小时）后移到 **recently closed**。如果在应用关闭期间重启了看板，看板就不知道应用名了：在应用再次运行之前，这些会话以核心名称显示，点击会在终端窗口中打开（`hc attach`）。
+- 为 Ovis 自己的核心选择 Ovis 应用时，会优先使用应用链接；不支持链接时，会在浏览器标签页打开会话网址。实测 macOS 上的 Ovis 0.5.4 没有 `ovis://` 处理程序。
+- whosup 不会为显示会话而启动已关闭的应用。
 - **要求令牌或登录的服务器**，看板不去操作，也不绕过它：它的会话只能查看和跳转。
-- **在 macOS 以外**找不到应用名，不会把应用窗口切到前台，而是在终端窗口中打开该会话（`hc attach`）。在 macOS 上，把 *Herdr app sessions open in* 设为 terminal window 时也是这样。因为没有应用名可以提示，那个核心没在运行时，看板会提示该会话的核心没在运行。
 - **不再读取的核心：** 如果你自己指定了要读取的核心（`WHOSUP_CORES`、`HC_SOCKET` 或 `HC_SESSION`），以你的设置为准：不在其中的核心即使还有打开的会话也不会读取，这些会话很快会移到 **recently closed**。在那之前点击这样的会话，什么都不会打开，看板会提示现在无法确认那个核心。
-- **网页终端：** 如果那个应用的网页终端在 `127.0.0.1` 上无需登录就能打开，会为那个 desk 填入它的地址；*Sessions open in* 选 web terminal 时就会使用它。
 
 查找方式：whosup 只询问 `127.0.0.1`，查看 7317–7330 端口，以及 ovis 桥接登记目录（`~/.config/ovis/bridges`，旧名称 `~/.config/herdr-web-ui/bridges`）里记录的端口。从登记目录中只取用每一项的端口和进程号；令牌不会被取出，也不会在任何地方保存或留下。只有进程仍在运行的项才会使用，在 macOS 和 Linux 上还要求那个进程确实在监听该端口（无法确认时照旧使用）。只有以 ovis 身份应答、并说明自己显示的是 herdr-core 的服务器才算数；核心名称使用该服务器报告的名称。显示 herdr desk 的 ovis 服务器仍像以前一样作为那个 desk 的网页终端。
 
@@ -373,9 +442,11 @@ whosup 通过 Herdr 桌面应用的核心 herdr-core 读取应用里的终端。
 - `node scripts/doctor.mjs` 会显示 core 行（套接字，或 *not running*）、查找过的状态目录，以及是否找到 `herdr-app`；`autoconf` 操作会显示 L6 通道及其依据（见[值的来源与自动检测](#值的来源与自动检测)）。
 - 在 Windows 上 herdr-core 是否通过 named pipe 监听，尚未确认。
 
-### ovis：在其他设备或手机上打开会话
+### 用于 herdr 桌面的 Ovis
 
 [ovis](https://github.com/devswha/ovis) 是 herdr 的 Web 客户端（聊天、实时终端、手机应用）。whosup 只负责找到正在运行的 ovis 并填好地址，不会启动或停止它。
+
+在 macOS 上使用 ovis.sh 安装 Ovis 服务器 0.5.4 时，安装程序还启用了 `tailscale serve`，将 tailnet HTTPS 端口 443 转发到 `127.0.0.1:7317`。使用该安装程序后可用 `tailscale serve status` 检查。这不是 whosup 安装程序的行为，也不会授予远程看板写权限。
 
 ```bash
 herdr plugin install devswha/ovis --yes          # 依据 ovis 的 INSTALL.md
@@ -385,10 +456,10 @@ herdr plugin action invoke devswha.ovis.start
 - 作为 herdr 插件安装的 ovis 会随 herdr 一起在 `http://127.0.0.1:7317` 启动，并跟随启动它的那个 desk 的套接字。
 - 一个 ovis 服务器只对应一个 desk。要查看其他 desk，就在另一个端口再启动一个 ovis 服务器，并设置 `PORT` 和 `HERDR_SOCKET=~/.config/herdr/sessions/<名称>/herdr.sock`（见 ovis INSTALL.md 的 Configuration）。whosup 会查看 7317–7330 端口，以及 ovis 桥接登记目录里记录的端口（见 [运行自己核心的应用](#运行自己核心的应用)）。
 - whosup 在每次启动时检查这些端口（L7 通道）；安装时的 first-run setup 也会检查它们，用来决定问什么。只有当 `GET /api/health?scope=bridge` 用 ovis 自有的字段应答时才视为 ovis。desk 取自监听该端口的进程的 `HERDR_SOCKET`（没有则取 `HERDR_SESSION`），macOS 用 `ps` 读取，Linux 用 `/proc`。对 herdr 列出的每个 desk，填入地址 `http://127.0.0.1:<port>/?pane={pane}`。如果知道服务器的 `HERDR_SOCKET`，而 herdr 用另一个套接字显示同名的 desk（名字相同的另一个 herdr），就什么都不填，并把那个端口标为“需要确认”。
-- 无法判断 desk 时（Windows、herdr 列表中没有的 desk、同一 desk 有两个服务器），不填任何地址，并把该端口标为“需确认”。这时请在 **settings** 里自己填写地址。
-- 无论有没有 ovis，点击默认都会打开终端窗口。第一次打开看板时会出现 first-run setup（安装时已在终端里完成过就不会出现），汇总检测到的环境，并为每一项列出检测到的选项；只有检测到与 desk 对应的 ovis 时，*Sessions open in* 才会在 terminal window 之外多出 web terminal 和 both。确认之前，看板最多每 5 秒重新检测一次，所以比 whosup 晚启动的 ovis 也会出现在选项里；之后可用 **settings** 的 **re-detect** 重新检查，无需重启。点击 **start with these** 后，选择保存在服务器上（`click_target`），作为所有浏览器的默认值；**settings** → *Sessions open in* 改的也是这个默认值，勾选 *only in this browser* 后只在当前浏览器里生效，浏览器里有自己保存的值时就用它。你自己填写的地址只保存在当前浏览器里。
+- 在 Windows 上，仅凭 Ovis 端口无法判断它对应哪个桌面。在 **Settings > Connection** 中找到可打开 Web 的已签名 Ovis 候选项，再从正在运行的 herdr 桌面中选出已确认由该服务器显示的桌面。每个桌面最多关联一个候选项。如果套接字不匹配、两个服务器指向同一桌面，或你无法确认对应关系，请保持未关联，不要猜测或手动填写网址来绕过检查。
+- herdr 会话可在终端或网页中打开。只有检测到该桌面的 Ovis 才能选网页；Ovis 下线时改用所选终端。这些选项只对本地访问生效。远程访问时，herdr 卡片会在看板内打开。
 
-填入的地址是 `127.0.0.1`，所以会在运行 ovis 的电脑上打开。从其他设备访问时，把那个端口也转发过去（`ssh -L 4790:127.0.0.1:4790 -L 7317:127.0.0.1:7317 <host>`），或在 **settings** 里换成该设备能访问到的地址。在手机上请使用 ovis 自己的应用和中继（见 ovis 的 README）。要从看板打开会话，看板不能是只读模式。
+填入的地址是 `127.0.0.1`，所以会在运行 ovis 的电脑上打开。从看板打开网页终端需要可写的本地连接。要从其他设备使用看板，请使用上文介绍的可选 tailnet 连接（除你自己的设备外为只读），不要转发具有写入权限的本地看板端口。在手机上单独访问 ovis 时，请使用 ovis 自己的应用和中继（见 ovis 的 README）。只读模式下仍可在实验性窗口中查看 herdr 或 herdr-core 会话。
 
 ### Windows
 
@@ -410,9 +481,9 @@ node scripts\launch.mjs start           # 与 start 操作相同（也有 status
 $env:FRONT_APP='Windows Terminal'; node bin\whosup.mjs
 ```
 
-- 自动检测在每次启动前运行。安装时（`launch.mjs install`）只检查 Node：不检测、不提问，也不写入任何内容；手动运行检测用 `launch.mjs preflight`。`PATH` 中有 `wt.exe` 时选择 **Windows Terminal**，否则点击时打开 PowerShell 窗口。
+- 自动检测在每次启动前运行。安装时（`launch.mjs install`）只检查 Node：不检测、不提问，也不写入任何内容；手动运行检测用 `launch.mjs preflight`。自动模式下，`PATH` 中有 `wt.exe` 时使用 Windows Terminal，否则使用 Windows 的默认终端。
 - 通过 SSH 启动，或处于 Windows 会话 0（服务；先看 `SESSIONNAME`，没有时看进程的会话编号——桌面上的登录计划任务没有 `SESSIONNAME` 也算桌面）时，whosup 视为远程：桌面上什么也不会显示，所以既不打开浏览器，也不把窗口切到前台（*Terminal app* = off）。要用窗口，请从桌面会话启动。
-- 点击会话会把显示其 desk 的终端窗口切到前台；没有这样的窗口时，会新开一个连接到该 desk 的 PowerShell 窗口。可在设置的 *Terminal app* 中选择 **auto**、**PowerShell**、**Windows Terminal** 或 **off**（也可设置 `FRONT_APP`）。
+- 在 macOS 和 Windows 上选「关闭」不会弹出窗口。在 Windows 上，窗口宿主（Windows Terminal 或系统默认终端）和 shell 分开选择。自动模式优先使用 PowerShell 7（`pwsh`），未安装时使用 Windows PowerShell。
 - `node bin\whosup.mjs` 不读取 `.env`；`launch.mjs` 和插件操作会读取（只有 `KEY=value` 行，不执行任何内容）。
 - 需要 Windows 版 Node 22.13+（[nodejs.org](https://nodejs.org)，或 nvm-windows、Volta、fnm）在 `PATH` 中，herdr 在 `PATH` 中（或设置 `HERDR_BIN_PATH`）。
 - 尚未在 Windows 真机上确认：Herdr 桌面应用（herdr-core）在 Windows 上是否通过 named pipe 监听，以及启动钩子返回后 herdr 是否让 whosup 继续运行。`win-doctor` 会显示这两点。安装刚结束时看板是否会自动启动，也尚未在真机上确认；没有启动时请运行 `win-start` 操作。在 Windows 上安装时什么都不问：herdr 在不可见的控制台里执行安装步骤（这是从 herdr 源码读到的，尚未在真机上确认）。在 Windows 上能找到 ovis 端口，但无法得知每个端口对应的 desk，所以标为“需确认”。
@@ -434,7 +505,7 @@ $env:FRONT_APP='Windows Terminal'; node bin\whosup.mjs
 | L1 | 操作系统 | 仅报告：herdr 在 macOS 和 Linux 上运行 `sh` 条目，在 Windows 上运行 `node` 条目；Windows 上不提供系统通知选项 | — |
 | L2 | Node 22.13+ 与 `node:sqlite` | 版本更低时安装会给出提示并停止 | 升级 Node |
 | L3 | 是否为桌面会话：SSH（`SSH_CONNECTION`、`SSH_TTY`）、会话 0 的 Windows（无 `SESSIONNAME` 且会话编号为 0）、没有 `DISPLAY`/`WAYLAND_DISPLAY` 的 Linux | 远程时不打开浏览器（`OPEN_BROWSER` 0）；还会关闭把窗口切到前台（macOS 和 Windows，`FRONT_APP` 值为 `off`） | `OPEN_BROWSER`、`FRONT_APP`、*Terminal app* |
-| L4 | 终端应用。macOS：当前显示 herdr 的应用，否则为正在输入命令的那个终端（`TERM_PROGRAM`，或 `TERM`），再否则为已安装的 Ghostty、iTerm、WezTerm 或 kitty。Windows：`PATH` 中的 `wt.exe`。Linux：不检查 | macOS：没有窗口显示该 desk 时用来打开新窗口的应用（点击时仍切到正在显示该 desk 的应用，设置中显示为 *auto*）。Windows：使用的终端。找不到时用点击时显示 herdr 的应用，再没有则用 Terminal（macOS）或 PowerShell 窗口（Windows） | *Terminal app*、`FRONT_APP` |
+| L4 | 终端应用。macOS：当前显示 herdr 的应用，否则为正在输入命令的那个终端（`TERM_PROGRAM`，或 `TERM`），再否则为已安装的 Ghostty、iTerm、WezTerm 或 kitty。Windows：`PATH` 中的 `wt.exe`。Linux：不检查 | macOS：将显示该桌面的窗口切到前台；如果没有，就用检测到的应用打开新窗口，找不到应用时使用 Terminal。Windows：优先使用 Windows Terminal，找不到时使用系统默认终端 | *Terminal app*、`FRONT_APP` |
 | L5 | herdr：可执行文件、版本、运行中的 desk | 仅报告；找到 herdr 时读取 herdr 的 desk | `HERDR_BIN_PATH`、`WHOSUP_RUNTIMES` |
 | L6 | Herdr 桌面应用：herdr-core 套接字（`default` 核心或 `HC_SESSION`）、`herdr-app` 命令 | 仅报告；核心运行期间读取它的终端 | `WHOSUP_RUNTIMES`、`HC_SOCKET`、`HERDR_APP_*` |
 | L7 | 127.0.0.1:7317–7330 以及 ovis 桥接登记目录里记录的端口上的 ovis，以及每个服务器显示的 desk 或 herdr-core 核心 | 每个 desk 的网页终端地址；点击仍打开终端窗口。也读取[运行自己核心的应用](#运行自己核心的应用)的核心 | first-run setup、*Sessions open in* 及每个 desk 的地址、`WHOSUP_CORES` |
@@ -455,7 +526,7 @@ $env:FRONT_APP='Windows Terminal'; node bin\whosup.mjs
 
 ## 不是 whosup 的范围
 
-终端镜像、聊天，以及用手机输入：请看 [ovis](https://github.com/devswha/ovis)。看板驱动的代理：herdr-board。whosup 只负责看和跳转。
+whosup 的核心是找出需要关注的会话，并在原来的终端或应用中打开。可选的实验性会话窗口也能在上述限制下向 herdr 和 herdr-core 会话发送本地输入；远程访问默认关闭，开启后除所有者的设备外均为只读。相关工具：[ovis](https://github.com/devswha/ovis)、herdr-board。
 
 ## 许可证
 

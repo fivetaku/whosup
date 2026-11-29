@@ -3,6 +3,7 @@
 import { test, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { settingsPanel } from '../test-support/settings-panel.mjs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -24,7 +25,7 @@ const { openDb } = await import('../src/db.mjs')
 const { cdLine } = await import('../scripts/desks.mjs')
 const doctor = await import('../scripts/doctor.mjs')
 
-afterEach(() => { _setPlatform(null); herdr.setFrontApp(''); delete process.env.FRONT_APP })
+afterEach(() => { _setPlatform(null); herdr.setFrontApp(''); herdr.setWinShell(undefined); delete process.env.FRONT_APP })
 
 // ── A2: e82b667 FRONT_APP 회귀 ──────────────────────────────────────
 test('윈도우: FRONT_APP에 경로·괄호가 든 값도 그대로 켜진다(9b4bc0f 대비 회귀 고정)', () => {
@@ -55,13 +56,17 @@ test('윈도우: 설정에서 경로 값을 저장할 수 있고, 줄바꿈은 �
 })
 
 // ── 창 올리기 기본값·터미널 감지 ─────────────────────────────────────
-test('윈도우 창 올리기: 기본은 켬(PowerShell), off로 끄고, Windows Terminal·pwsh를 알아본다', () => {
-  assert.equal(herdr.winTerminal(''), 'powershell')
-  assert.equal(herdr.winTerminal(undefined), 'powershell')
+test('윈도우 창 호스트와 셸을 따로 고르며 자동 셸은 설치된 pwsh를 우선한다', () => {
+  assert.equal(herdr.winTerminal('default'), 'default')
   for (const v of ['off', 'OFF', 'none', '0', 'false', '끔']) assert.equal(herdr.winTerminal(v), null, v)
   for (const v of ['Windows Terminal', 'Windows Terminal (Preview)', 'wt', 'wt.exe', 'C:\\x\\wt.exe']) assert.equal(herdr.winTerminal(v), 'wt', v)
-  assert.equal(herdr.winTerminal('C:\\Program Files\\PowerShell\\7\\pwsh.exe'), 'pwsh')
-  assert.equal(herdr.winTerminal('on'), 'powershell')
+  assert.equal(herdr.winTerminal('C:\\Program Files\\PowerShell\\7\\pwsh.exe'), 'default')
+  assert.equal(herdr.winTerminal('on'), 'default')
+  assert.equal(herdr.winShell('auto', { PATH: '' }), 'powershell')
+  const path = mkdtempSync(join(dir, 'pwsh-'))
+  writeFileSync(join(path, 'pwsh.exe'), '')
+  assert.equal(herdr.winShell('auto', { PATH: path }), 'pwsh')
+  assert.equal(herdr.winShell('powershell', { PATH: path }), 'powershell')
 })
 // 2회차 회차 2: 자동 값이 Windows Terminal이어도 사람이 PowerShell을 고를 수 있어야 한다(전에는 PowerShell 프리셋 값이 ''라 자동으로 되돌아갔다).
 test('윈도우 설정: 자동 Windows Terminal 위에 PowerShell을 고르면 그 값이 이기고, 자동을 고르면 자동으로 돌아간다', async () => {
@@ -72,30 +77,37 @@ test('윈도우 설정: 자동 Windows Terminal 위에 PowerShell을 고르면 �
   try {
     const term = () => { const [human, auto] = frontAppChoice(db); return herdr.winTerminal(human || auto) }   // herdr.mjs effectiveApp과 같은 순서
     assert.equal(term(), 'wt', '아무것도 고르지 않으면 자동(Windows Terminal)')
-    assert.equal(setSettings(db, { front_app: 'PowerShell' }).ok, true)
-    assert.deepEqual(frontAppChoice(db), ['PowerShell', 'Windows Terminal'])
-    assert.equal(term(), 'powershell', 'PowerShell을 고르면 자동 Windows Terminal을 이긴다')
-    for (const v of ['PowerShell', 'powershell', 'powershell.exe']) assert.equal(herdr.winTerminal(v), 'powershell', v)
+    assert.equal(setSettings(db, { front_app: 'default' }).ok, true)
+    assert.deepEqual(frontAppChoice(db), ['default', 'Windows Terminal'])
+    assert.equal(term(), 'default', 'OS 기본 호스트를 직접 고르면 자동 WT를 이긴다')
+    for (const v of ['PowerShell', 'powershell', 'powershell.exe']) assert.equal(herdr.winTerminal(v), 'default', v)
     assert.equal(setSettings(db, { front_app: null }).ok, true)   // 화면의 '자동' = 빈 값 저장 = 사람 값 지우기
     assert.deepEqual(frontAppChoice(db), ['', 'Windows Terminal'])
     assert.equal(term(), 'wt')
     const w = herdr.WIN_CHOICES
-    assert.deepEqual(w.find(([, v]) => v === 'PowerShell'), ['PowerShell', 'PowerShell'], 'PowerShell 프리셋은 빈 값이 아니다')
+    assert.ok(w.some(([, v]) => v === 'default'))
     assert.deepEqual(w.filter(([, v]) => v === ''), [['auto', '']], "빈 값은 '자동' 하나뿐")
   } finally { setAutoValues(null) }
 })
-test('설정 화면: 윈도우도 자동 값은 \'자동\' 단추로 보이고(빈 값), 자동 선택지 이름은 T.appAuto', async () => {
-  const { readFileSync } = await import('node:fs')
-  const html = readFileSync(new URL('../src/board/index.html', import.meta.url), 'utf8')
-  assert.match(html, /const frontVal = data\.origins\?\.front_app\?\.source === 'auto' \? '' :/)
-  assert.match(html, /a === 'off' \? T\.appOff : a === '' \? T\.appAuto : n/)
+function windowsPanel(front, source) {
+  return settingsPanel({ detected: { platform: 'win32' }, settings: { front_app: front }, origins: { front_app: { source } }, ranges: { os_notify: {} },
+    autoconf: { summary: { os: 'win32', options: { terminal_apps: [{ name: 'default', opens_new: true }], win_shells: ['powershell', 'pwsh'] } } } })
+}
+test('설정 화면: 자동 값과 예전 PowerShell 창 값을 읽고 창과 셸을 별도로 저장한다', async () => {
+  for (const [old, source, value] of [['Windows Terminal', 'auto', ''], ['PowerShell', 'panel', 'default']]) {
+    const ui = windowsPanel(old, source)
+    assert.equal(ui.controls('front_app').find((b) => b.selected).value, value)
+    await ui.save(); assert.deepEqual(ui.posts[0].settings, {}, '그대로 저장하면 옛 값·감지 값을 덮어쓰지 않는다')
+    await ui.pick('front_app', 'off'); ui.tab('advanced'); await ui.pick('win_shell', 'pwsh'); await ui.save()
+    assert.deepEqual(ui.posts[1], { path: '/api/settings', settings: { front_app: 'off', win_shell: 'pwsh' } })
+  }
 })
 test('detectTerminal: win32에서 supported:true와 윈도우 선택지, 리눅스는 그대로 supported:false', async () => {
   _setPlatform('win32')
   const d = await herdr.detectTerminal()
   assert.equal(d.supported, true)
   assert.equal(d.platform, 'win32')
-  assert.deepEqual(d.choices.map(([, v]) => v), ['', 'PowerShell', 'Windows Terminal', 'off'])
+  assert.deepEqual(d.choices.map(([, v]) => v), ['', 'Windows Terminal', 'default', 'off'])
   _setPlatform('linux')
   assert.equal((await herdr.detectTerminal()).supported, false)
 })
@@ -163,9 +175,15 @@ test('PowerShell 명령: 작은따옴표가 든 경로·값이 깨지지 않는�
   assert.equal(herdr.winAttachCommand('C:\\herdr.exe', "x; Start-Process calc"), "& 'C:\\herdr.exe' '--session' 'x; Start-Process calc'")
   assert.equal(herdr.winRunCommand(['C:\\bin\\hc.exe', 'attach', 't4'], { HC_SESSION: 'default', HC_SOCKET: "C:\\a b\\it's.sock" }),
     "$env:HC_SESSION='default'; $env:HC_SOCKET='C:\\a b\\it''s.sock'; & 'C:\\bin\\hc.exe' 'attach' 't4'")
-  // Windows Terminal은 ; 를 탭 구분으로 읽는다 → \; 로 넘긴다
-  assert.deepEqual(herdr.winOpener('wt', "$env:A='1'; & 'hc'"), { file: 'wt.exe', args: ['powershell.exe', '-NoProfile', '-Command', "$env:A='1'\\; & 'hc'"] })
-  assert.deepEqual(herdr.winOpener('pwsh', 'x'), { file: 'pwsh.exe', args: ['-NoProfile', '-Command', 'x'] })
+  const cmd = "$env:A='1'; & 'C:\\a b\\한글.exe'"
+  for (const shell of ['pwsh', 'powershell']) {
+    for (const host of ['default', 'wt']) {
+      const { file, args } = herdr.winOpener(host, cmd, shell)
+      assert.equal(file, host === 'wt' ? 'wt.exe' : `${shell}.exe`)
+      assert.deepEqual(args.slice(0, -1), [...(host === 'wt' ? ['-w', 'new', `${shell}.exe`] : []), '-NoProfile', '-EncodedCommand'])
+      assert.equal(Buffer.from(args.at(-1), 'base64').toString('utf16le'), cmd)
+    }
+  }
   assert.equal(cdLine("C:\\Users\\O'Brien\\proj", true), "Set-Location -LiteralPath 'C:\\Users\\O''Brien\\proj'; Clear-Host")
   assert.equal(cdLine('/a b', false), 'cd "/a b"; clear')
 })
@@ -179,16 +197,19 @@ test('윈도우 세션 클릭: 도우미에 데스크·터미널·새 창 명령
   _setPlatform('win32')
   process.env.HERDR_BIN_PATH = "C:\\it's\\herdr.exe"
   try {
-    const h = fakeHelper('opened'); herdr._setWinHelper(h)
-    herdr.setFrontApp('')
-    assert.equal(await herdr.activateTerminal('w20a', 0), 'raised')
-    assert.equal(await herdr.activateTerminal('w20a', 33), 'raised')
-    await new Promise((r) => setImmediate(r))
-    assert.deepEqual(h.lines, ["w20a|0|0|powershell|& 'C:\\it''s\\herdr.exe' '--session' 'w20a'", "w20a|33|1|powershell|& 'C:\\it''s\\herdr.exe' '--session' 'w20a'"])
+    const h = fakeHelper((line) => line.split('|')[2] === '1' ? 'pending' : 'opened'); herdr._setWinHelper(h)
+    herdr.setFrontApp('default')
+    herdr.setWinShell('pwsh')
+    assert.equal(await herdr.activateTerminal('w20a', 0), 'opened')
+    assert.equal(await herdr.activateTerminal('w20a', 33), 'pending')
+    assert.deepEqual(h.lines.map((line) => line.split('|').slice(0, 5)), [
+      ['w20a', '0', '0', 'pwsh.exe', 'pwsh.exe'], ['w20a', '33', '1', 'pwsh.exe', 'pwsh.exe'],
+    ])
+    assert.equal(Buffer.from(h.lines[0].split(' ').at(-1), 'base64').toString('utf16le'), "& 'C:\\it''s\\herdr.exe' '--session' 'w20a'")
     // 터미널을 바꾸면 따로 센다
     herdr.setFrontApp('Windows Terminal')
     await herdr.activateTerminal('w20a', 0)
-    assert.match(h.lines.at(-1), /^w20a\|0\|0\|wt\|/)
+    assert.match(h.lines.at(-1), /^w20a\|0\|0\|wt\.exe\|pwsh\.exe\|-w new pwsh\.exe /)
   } finally { delete process.env.HERDR_BIN_PATH; herdr._setWinHelper(null) }
 })
 test('윈도우 세션 클릭: 이미 떠 있던 창을 올렸다는 답이면 표시를 지워 다음 클릭이 새 창을 열 수 있다', async () => {
@@ -196,8 +217,7 @@ test('윈도우 세션 클릭: 이미 떠 있던 창을 올렸다는 답이면 �
   const h = fakeHelper('raised:console:42'); herdr._setWinHelper(h)
   try {
     herdr.setFrontApp('')
-    await herdr.activateTerminal('w20b', 0)
-    await new Promise((r) => setImmediate(r))
+    assert.equal(await herdr.activateTerminal('w20b', 0), 'raised')
     await herdr.activateTerminal('w20b', 0)
     assert.deepEqual(h.lines.map((l) => l.split('|')[2]), ['0', '0'])
   } finally { herdr._setWinHelper(null) }
@@ -221,6 +241,24 @@ test('윈도우 창 올리기 끔(off): 도우미에 아무것도 보내지 않�
     assert.equal(await herdr.raiseApp('Herdr'), 'off')
     assert.equal(await herdr.openWindowRunning(['hc', 'attach', 't1'], 'core-t1', { HC_SESSION: 'default' }), 'off')
     assert.deepEqual(h.lines, [])
+  } finally { herdr._setWinHelper(null) }
+})
+test('Windows: 도우미 실패는 성공이 아니며 실패 직후 새 창을 다시 열 수 있다', async () => {
+  _setPlatform('win32')
+  herdr.setFrontApp('Windows Terminal')
+  herdr.setWinShell('pwsh')
+  const replies = ['not_installed', 'fail:foreground-locked', 'opened', 'fail:none']
+  const h = fakeHelper(() => replies.shift()); herdr._setWinHelper(h)
+  try {
+    assert.equal(await herdr.activateTerminal('v8-win-test'), 'not_installed')
+    assert.equal(await herdr.activateTerminal('v8-win-test'), 'failed')
+    assert.equal(await herdr.openWindowRunning(['hc', 'attach', 't1'], 'v8-core-test'), 'opened')
+    assert.equal(await herdr.raiseApp('Herdr', 0, { launch: false }), 'none')
+    assert.deepEqual(h.lines.slice(0, 2).map((l) => l.split('|')[2]), ['0', '0'])
+    assert.match(h.lines[2], /^!open\|wt\.exe\|pwsh\.exe\|-w new pwsh\.exe /)
+    herdr.setFrontApp('missing-whosup-test-terminal')
+    assert.equal(await herdr.activateTerminal('v8-win-test'), 'not_installed')
+    assert.equal(h.lines.length, 4)
   } finally { herdr._setWinHelper(null) }
 })
 test('윈도우 Herdr 앱 올리기: 도우미에 앱 이름만(글자 거름) 보낸다', async () => {
@@ -302,29 +340,24 @@ test('윈도우 서버의 /api/settings: 터미널 항목을 그릴 감지 결�
     const r = await (await fetch(`http://127.0.0.1:${server.address().port}/api/settings`)).json()
     assert.equal(r.detected.supported, true)
     assert.equal(r.detected.platform, 'win32')
-    assert.deepEqual(r.detected.choices.map(([n]) => n), ['auto', 'PowerShell', 'Windows Terminal', 'off'])
+    assert.deepEqual(r.detected.choices.map(([, value]) => value), ['', 'Windows Terminal', 'default', 'off'])
   } finally { await new Promise((res) => server.close(res)); server.closeAllConnections?.() }
 })
-test('설정 화면: 윈도우 서버면 윈도우 선택지·안내를 쓰고 macOS 알림(os_notify) 항목을 뺀다', async () => {
-  const { readFileSync } = await import('node:fs')
-  const html = readFileSync(new URL('../src/board/index.html', import.meta.url), 'utf8')
-  const I18N = new Function(`${html.match(/const I18N = \{[\s\S]*?\n\}\n/)[0]}; return I18N`)()
-  for (const l of ['ko', 'en']) for (const k of ['appHintWin', 'appOff', 'appPhWin']) assert.ok(I18N[l][k], `${l}.${k}`)
-  assert.match(html, /const winSrv = data\.detected\?\.platform === 'win32'/)
-  assert.match(html, /\$\{data\.detected\?\.supported \? `<div class="setrow cmdrow" id="front-app-row"/)
-  assert.match(html, /winSrv \? \(data\.detected\.choices \|\| \[\]\)/)
-  assert.match(html, /filter\(\(\[k, r\]\) => !r\.text && !\(winSrv && k === 'os_notify'\)\)/)
+test('설정 화면: 미설치 WT는 비활성화하고 기본 터미널·끔만 선택 가능하며 Mac 전용 선택지는 없다', () => {
+  const ui = windowsPanel('', 'default'), hosts = ui.controls('front_app')
+  assert.equal(hosts.find((b) => b.value === 'Windows Terminal').disabled, true)
+  for (const value of ['default', 'off']) assert.equal(hosts.find((b) => b.value === value).disabled, false)
+  assert.ok(!hosts.some((b) => ['Ghostty', 'iTerm', 'Terminal'].includes(b.value)))
+  ui.tab('alerts'); assert.deepEqual(ui.controls('os_notify'), [])
 })
 
 // 도우미 PowerShell 본문은 JS 템플릿 문자열 안에 있다: 역슬래시가 JS에서 한 번 먹히므로 실제로 PowerShell이 받는 글자를 본다.
-test('윈도우 도우미 본문: 줄 형식·새 창 금지·wt의 세미콜론 바꾸기·작은따옴표 겹치기가 PowerShell에 그대로 간다', async () => {
+test('윈도우 도우미 본문: 창·셸 실행 파일을 확인한 뒤 동일한 인자를 Start-Process에 넘긴다', async () => {
   const { readFileSync } = await import('node:fs')
   const src = readFileSync(new URL('../src/runtime/herdr.mjs', import.meta.url), 'utf8')
   const body = src.match(/const WIN_HELPER_PS = `([\s\S]*?)`\nclass Helper/)[1]
   const ps = new Function(`return \`${body}\``)()
-  assert.match(ps, /\$ses, \$split, \$noopen, \$term, \$cmd = \$line\.Split\('\|', 5\)/)
-  assert.match(ps, /if \(-not \$done -and \$noopen -eq '1'\) \{ \$res = 'opened:waiting' \}/)
-  assert.ok(ps.includes(String.raw`($cmd -replace ';', '\;')`), 'wt.exe에는 ; 대신 \\; 가 가야 한다')
-  assert.ok(ps.includes(`($bin -replace "'", "''")`))
-  assert.doesNotMatch(ps, /WIN_RAISE_PS|"& '\$bin' \$want"/)
+  assert.match(ps, /\$ses, \$split, \$noopen, \$file, \$shell, \$arguments = \$line\.Split\('\|', 6\)/)
+  assert.match(ps, /if \(-not \$done -and \$noopen -eq '1'\) \{ \$res = 'pending' \}/)
+  assert.match(ps, /Start-Process -FilePath \$file -ArgumentList \$arguments/)
 })

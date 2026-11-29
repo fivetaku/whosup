@@ -97,30 +97,35 @@ const REG_PID = regNumber('pid')
 const REG_OBJECT = /^\s*\{[\s\S]*\}\s*$/
 const MAX_FILE = 64 * 1024
 // 등록부에서 [포트]: pid 가 살아 있는 항목만. 없는 폴더·깨진 파일·죽은 pid(앱을 끈 뒤 남은 파일)는 조용히 넘어간다.
-export function registryPorts(dirs, alive = pidAlive) {
+function registryInventory(dirs, alive) {
   const out = []
+  let complete = true
   const seen = new Set()
   for (const dir of dirs) {
     let real, names
-    try { real = realpathSync(dir); names = readdirSync(real) } catch { continue }
+    try { real = realpathSync(dir); names = readdirSync(real) } catch (err) { if (err.code !== 'ENOENT') complete = false; continue }
     if (seen.has(real)) continue
     seen.add(real)
-    for (const n of names.filter((x) => x.endsWith('.json')).slice(0, 200)) {
+    const files = names.filter((x) => x.endsWith('.json'))
+    if (files.length > 200) complete = false
+    for (const n of files.slice(0, 200)) {
       try {
         const file = join(real, n)
         const st = statSync(file)
-        if (!st.isFile() || st.size > MAX_FILE) continue
+        if (!st.isFile() || st.size > MAX_FILE) { complete = false; continue }
         const text = readFileSync(file, 'utf8')
-        if (!REG_OBJECT.test(text)) continue
+        if (!REG_OBJECT.test(text)) { complete = false; continue }
         const port = Number(REG_PORT.exec(text)?.[1])
         const pid = Number(REG_PID.exec(text)?.[1])
-        if (!validPort(port) || !Number.isInteger(pid) || pid <= 1 || !alive(pid)) continue
+        if (!validPort(port) || !Number.isInteger(pid) || pid <= 1) { complete = false; continue }
+        if (!alive(pid)) continue
         if (!out.includes(port)) out.push(port)
-      } catch {}
+      } catch { complete = false }
     }
   }
-  return out
+  return { ports: out, complete }
 }
+export const registryPorts = (dirs, alive = pidAlive) => registryInventory(dirs, alive).ports
 // desktop.json = { port, server: { pid, … } | null } (token 은 없다). 서버가 내려가면 server 가 null 이 되고 port 는 남는다 —
 // 그런 포트는 쓰지 않는다. server.pid 가 적혀 있으면 살아 있을 때만 쓴다.
 export function desktopPort(dirs, alive = pidAlive) {
@@ -210,25 +215,30 @@ export function drivable(body) {
   return { ok: false, reason: let_in ? 'watch_only' : typeof a.reason === 'string' && /^[a-z_]{1,40}$/.test(a.reason) ? a.reason : 'token_required' }
 }
 // 지금 그 코어를 보여 주는 서버. 부를 때마다 파일을 다시 읽고 서버에 다시 묻는다(기억해 두는 포트가 없다).
-//   { state: 'ok', port }               그 코어를 보여 준다고 답했고 토큰 없이 조작할 수 있다
+//   { state: 'ok', port, uniqueEndpoint }  그 코어를 보여 준다고 답했고 토큰 없이 조작할 수 있다. 전역 앱 링크는 단일 엔드포인트일 때만 쓴다.
 //   { state: 'locked', port, reason }   그 코어의 서버인데 조작을 받지 않는다. 들여보내지 않은 요청에는 서버가 코어 이름을 알려 주지
 //                                       않으므로, 그 앱의 desktop.json 이 가리키는 서버일 때만 "그 코어의 서버"로 본다
 //                                       (등록부의 다른 잠긴 서버는 누구 것인지 모른다 — 이 코어 것으로 치지 않는다)
 //   { state: 'none' }                   없다(앱이 꺼져 있다)
 // app = 그 코어를 보여 주는 앱 이름(코어 프로필 — desktop.json 을 찾는 데만 쓴다. 모르면 등록부만 본다).
-export async function findServer(coreName, { app = null } = {}) {
-  let ports = [], own = null
-  try { ports = registryPorts(LOOKUP.registryDirs(), LOOKUP.alive) } catch {}
-  try { own = app ? desktopPort(LOOKUP.userDataDirs(app), LOOKUP.alive) : null } catch {}
-  const cands = [...new Set([...ports, ...(own ? [own] : [])])]
+export async function findServer(coreName, { app = null, detectedPorts = [] } = {}) {
+  let inventory = { ports: [], complete: false }, desktop = []
+  try { inventory = registryInventory(LOOKUP.registryDirs(), LOOKUP.alive) } catch {}
+  try { if (app) desktop = LOOKUP.userDataDirs(app).map((d) => desktopPort([d], LOOKUP.alive)).filter(Boolean) } catch { inventory.complete = false }
+  const cands = [...new Set([...inventory.ports, ...desktop])]
+  // Detection may also have found an unregistered listener. It is evidence against a
+  // global link, not permission to send a request to a cached or user-provided address.
+  const endpoints = new Set([...cands, ...(Array.isArray(detectedPorts) ? detectedPorts.filter(validPort) : [])])
   const bodies = await Promise.all(cands.map((port) => health(port)))
   let locked = null
   for (const [i, port] of cands.entries()) {
     const body = bodies[i]
     if (!body) continue
     const d = drivable(body)
-    if (servedCore(body) === coreName) return d.ok ? { state: 'ok', port } : { state: 'locked', port, reason: d.reason }
-    if (port === own && !d.ok && !locked) locked = { state: 'locked', port, reason: d.reason }
+    // OS dispatch of ovis:// names no endpoint. A second registered listener, even one
+    // that does not answer health, is not proof that the OS would choose this core.
+    if (servedCore(body) === coreName) return d.ok ? { state: 'ok', port, uniqueEndpoint: inventory.complete && endpoints.size === 1 } : { state: 'locked', port, reason: d.reason }
+    if (desktop.includes(port) && !d.ok && !locked) locked = { state: 'locked', port, reason: d.reason }
   }
   return locked || { state: 'none' }
 }
@@ -439,4 +449,28 @@ export async function openExternal(url, p = LINK.platform()) {
   const o = openerFor(url, p)
   if (!o) throw Object.assign(new Error('that address cannot be opened here'), { code: 'opener_refused' })
   return LINK.launch(...o)
+}
+
+// 설치된 Ovis 앱의 표준 위치만 찾는다. 사용자가 선택한 경우에만 launchInstalledApp을 호출하며,
+// PATH나 임의 경로를 실행하지 않는다. 앱이 꺼져 있어도 선택 UI가 지원 상태를 설명할 수 있게 한다.
+export function installedApp(p = platform(), env = process.env, home = homedir()) {
+  if (p === 'darwin') {
+    const paths = [join('/Applications', 'Ovis.app'), join(home, 'Applications', 'Ovis.app')]
+    return paths.find((x) => { try { return statSync(x).isDirectory() } catch { return false } }) || null
+  }
+  if (p === 'linux') {
+    const data = env.XDG_DATA_HOME || join(home, '.local', 'share')
+    const paths = [join(data, 'ovis-desktop', 'Ovis.AppImage'), join(data, 'ovis-desktop', 'ovis-desktop')]
+    return paths.find((x) => { try { return statSync(x).isFile() } catch { return false } }) || null
+  }
+  return null
+}
+
+export async function launchInstalledApp({ p = platform(), env = process.env, home = homedir(), launch = LINK.launch } = {}) {
+  const app = installedApp(p, env, home)
+  if (!app) throw Object.assign(new Error('Ovis app is not installed'), { code: 'app_not_installed' })
+  const opener = p === 'darwin' ? ['/usr/bin/open', [app], {}] : [app, [], {}]
+  try { await launch(...opener); return { app } } catch (err) {
+    throw Object.assign(new Error('Ovis app could not be started'), { code: 'app_launch_failed', cause: err })
+  }
 }
