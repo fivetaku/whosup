@@ -9,6 +9,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+const posix = { skip: process.platform === 'win32' ? '프로세스 시작 시각(ps)·연 파일(lsof)로 대화를 확정하는 해석기는 macOS·리눅스 전용이다(윈도우에서 startTimes·openFiles·fileHolders 는 null, bootAtMs 도 null 이라 재부팅 복구가 돌지 않는다)' : false }
+const posixHook = { skip: process.platform === 'win32' ? 'codex 훅 시험은 /bin/sh·/bin/ps·node 심볼릭 링크를 쓴다 — 훅 기록을 쓰는 해석기(ps 시작 시각 대조)가 macOS·리눅스 전용이다' : false }
 const dir = mkdtempSync(join(tmpdir(), 'wcodex-'))
 process.env.CODEX_HOME = join(dir, 'codex')
 process.env.WHOSUP_AGENT_SESSIONS_DIR = join(dir, 'agent-sessions')
@@ -52,7 +54,7 @@ function thread(id, cwd, { updated, prompt = 'Reply with exactly: PONG-E', archi
   tdb.prepare('INSERT OR REPLACE INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(id, f, Math.floor(updated / 1000) - 60, Math.floor(updated / 1000), source, cwd, title, 0, archived, prompt, threadSource)
 }
 
-test('codex: 칸 기록 + 그 칸의 살아 있는 codex(기록 시각이 시작 뒤) → 확정(direct)', async () => {
+test('codex: 칸 기록 + 그 칸의 살아 있는 codex(기록 시각이 시작 뒤) → 확정(direct)', posix, async () => {
   reset()
   thread(C1, '/w', { updated: START_MS + 60000 }); thread(C2, '/w', { updated: START_MS + 60000 })
   procs.set(91295, START)
@@ -76,7 +78,7 @@ test('codex: 시작 시각 불일치(기록이 그 프로세스보다 먼저 = �
   assert.deepEqual(await S.codex.resolve(ctx({ session: '../x' })), { sid: null, direct: false, why: 'no_record' }, '이상한 코어 이름은 경로로 쓰지 않는다')
 })
 
-test('codex: 래퍼 밑의 하위 codex(자손)도 잡고, 기록이 없으면 fg 의 `codex … resume <id>` 를 확인 필요로', async () => {
+test('codex: 래퍼 밑의 하위 codex(자손)도 잡고, 기록이 없으면 fg 의 `codex … resume <id>` 를 확인 필요로', posix, async () => {
   reset()
   procs.set(91301, START)
   record('e2e-codex2', 't2', { session_id: C2, at: new Date(START_MS + 1000).toISOString(), ppid: 91301 })
@@ -88,7 +90,7 @@ test('codex: 래퍼 밑의 하위 codex(자손)도 잡고, 기록이 없으면 f
   assert.equal((await S.codex.resolve(ctx({ terminal: 't4' }))).sid, null, '깨진 기록')
 })
 
-test('codex: 공용 데몬(app-server)이 첫 칸 TUI 의 자식으로 남아 칸의 자손에 들어도, 그 데몬이 띄운 훅 기록은 확정하지 않는다(why daemon)', async () => {
+test('codex: 공용 데몬(app-server)이 첫 칸 TUI 의 자식으로 남아 칸의 자손에 들어도, 그 데몬이 띄운 훅 기록은 확정하지 않는다(why daemon)', posix, async () => {
   reset()
   thread(C1, '/w', { updated: START_MS + 60000, source: 'vscode' })
   procs.set(57014, START); procs.set(57017, START)
@@ -98,7 +100,7 @@ test('codex: 공용 데몬(app-server)이 첫 칸 TUI 의 자식으로 남아 �
   assert.deepEqual(await S.codex.resolve(ctx({ pids: [56719, 57014, 57017], fgArgv: ['codex', '--no-daemon'] })), { sid: null, direct: false, why: 'daemon' }, '실행 인자가 아니라 훅을 띄운 프로세스로 가린다')
 })
 
-test('codex: 칸 안에서 돌린 `codex exec`(자손)가 덮어쓴 기록, exec·하위 에이전트 대화 id 는 확정하지 않는다. 대화 행이 아직 없으면 id 만(확정 아님)', async () => {
+test('codex: 칸 안에서 돌린 `codex exec`(자손)가 덮어쓴 기록, exec·하위 에이전트 대화 id 는 확정하지 않는다. 대화 행이 아직 없으면 id 만(확정 아님)', posix, async () => {
   const X = '01a22382-0000-7000-8000-00000000000e', SUB = '01a22382-0000-7000-8000-00000000005b', SUB2 = '01a22382-0000-7000-8000-00000000005c', NEW = '01a22382-0000-7000-8000-0000000000aa'
   reset()
   thread(X, '/w', { updated: START_MS + 60000, source: 'exec' })
@@ -138,7 +140,7 @@ test('codex 대화 있음·폴더 추정: has_user_event=0 이어도 요청 글�
   assert.deepEqual(S.codex.folderSessions('/w/mix', { before: at + 1000, since: at - 86400000 }).sort(), [id(1), id(6)])
 })
 
-test('codex liveHolders: thread-writer lock 을 연 프로세스가 있으면 held, lock 파일만 남았으면 free, lock 없으면 free', async () => {
+test('codex liveHolders: thread-writer lock 을 연 프로세스가 있으면 held, lock 파일만 남았으면 free, lock 없으면 free', posix, async () => {
   reset()
   const lock = join(process.env.CODEX_HOME, 'thread-writer-locks', `${C1}.lock`)
   assert.equal(await S.codex.liveHolders(C1), 'free')
@@ -200,7 +202,7 @@ test('훅: 칸 기록을 원자적으로 쓴다(임시 파일이 남지 않는�
   assert.deepEqual(readdirSync(d), ['t1.json'])
 })
 
-test('훅: sh -c 로 띄워도 ppid 는 셸이 아니라 셸의 부모', () => {
+test('훅: sh -c 로 띄워도 ppid 는 셸이 아니라 셸의 부모', posixHook, () => {
   const out = join(dir, 'hookout-sh')
   const r = spawnSync('/bin/sh', ['-c', `${JSON.stringify(process.execPath)} ${JSON.stringify(HOOK)}; true`], { input: hookIn(), encoding: 'utf8', timeout: 10000,
     env: { PATH: process.env.PATH, HOME: dir, WHOSUP_AGENT_SESSIONS_DIR: out, HC_SESSION: 's', HC_TERMINAL_ID: 't7' } })
@@ -208,7 +210,7 @@ test('훅: sh -c 로 띄워도 ppid 는 셸이 아니라 셸의 부모', () => {
   assert.equal(JSON.parse(readFileSync(join(out, 'codex', 's', 't7.json'), 'utf8')).ppid, process.pid)
 })
 
-test('훅: 공용 데몬(app-server)·`codex exec` 가 띄운 훅은 적지 않고, 대화형 codex 가 띄우면 그 pid 를 ppid 로 적는다', () => {
+test('훅: 공용 데몬(app-server)·`codex exec` 가 띄운 훅은 적지 않고, 대화형 codex 가 띄우면 그 pid 를 ppid 로 적는다', posixHook, () => {
   // `codex` 라는 이름의 node(심볼릭 링크)가 훅을 자식으로 띄운다: 훅이 ps 로 읽는 부모 실행 인자가 `…/codex -e … -- <뒤 인자>` 가 된다.
   const bin = join(dir, 'fakebin'); mkdirSync(bin, { recursive: true })
   const fake = join(bin, 'codex'); if (!existsSync(fake)) symlinkSync(process.execPath, fake)
@@ -234,7 +236,7 @@ test('훅: 잘못된 JSON·id 가 아닌 session_id·빈 입력이면 쓰지 않
 })
 
 // ── 판정 통합 ──
-test('재부팅 판정: 훅으로 확정한 codex 칸은 A(출처 hook). 데몬 모드 칸은 폴더의 대화가 하나일 때만 B(codex_daemon·folder_guess), 둘 이상이면 C(codex_daemon)', async () => {
+test('재부팅 판정: 훅으로 확정한 codex 칸은 A(출처 hook). 데몬 모드 칸은 폴더의 대화가 하나일 때만 B(codex_daemon·folder_guess), 둘 이상이면 C(codex_daemon)', posix, async () => {
   reset()
   const BOOT = Date.parse('2026-11-29T01:00:00Z'), PRE_OK = '2026-11-29T00:59:30.000Z'
   thread(C1, '/w/one', { updated: BOOT - 3600000 })

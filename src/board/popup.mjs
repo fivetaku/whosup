@@ -18,7 +18,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
 import { createHash, randomBytes } from 'node:crypto'
 import { stripVTControlCharacters } from 'node:util'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { questionOf } from './context.mjs'
 import { capsOf, providerOf, transcriptOf } from './providers/index.mjs'
@@ -218,7 +218,7 @@ export async function geometryOf(t) {
 const PASTE = (s) => `\x1b[200~${s}\x1b[201~`
 export async function sendText(t, text, enter, images = []) {
   if (typeof text !== 'string' || text.length > MAX_TEXT || /\0|\x1b/.test(text)) return { ok: false, code: 'bad_request' }
-  if (!Array.isArray(images) || images.length > 8 || images.some((p) => typeof p !== 'string' || !p.startsWith(attachDir() + '/') || p.includes('..') || /[\0\x1b\n]/.test(p))) return { ok: false, code: 'bad_request' }
+  if (!Array.isArray(images) || images.length > 8 || images.some((p) => typeof p !== 'string' || !p.startsWith(attachDir() + sep) || p.includes('..') || /[\0\x1b\n]/.test(p))) return { ok: false, code: 'bad_request' }
   const command = /^\/[^\s/]/.test(text) && !text.includes('\n')
   if (isCore(t)) {
     // 코어는 붙여넣고 Enter 를 한 요청으로만 한다. 글만 넣어 두기·이미지 따로 붙여넣기는 코어가 지켜 주는 길이 없어 하지 않는다.

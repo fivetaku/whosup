@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = mkdtempSync(join(tmpdir(), 'whosup-popup-routes-'))
 const env = {
-  HOME: root, TMPDIR: root,
+  HOME: root, USERPROFILE: root, TMPDIR: root,   // 윈도우의 homedir() 는 HOME 이 아니라 USERPROFILE 을 읽는다
   CLAUDE_PROJECTS_DIR: join(root, 'projects'),
   HERDR_BIN_PATH: fileURLToPath(new URL('../test-support/fake-popup-guard-herdr.mjs', import.meta.url)),
   POPUP_GUARD_FIXTURES: root,

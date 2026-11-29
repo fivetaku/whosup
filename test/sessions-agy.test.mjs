@@ -8,6 +8,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 
+const posix = { skip: process.platform === 'win32' ? '프로세스 시작 시각(ps)·연 파일(lsof)로 대화를 확정하는 해석기는 macOS·리눅스 전용이다(윈도우에서 startTimes·openFiles·fileHolders 는 null, bootAtMs 도 null 이라 재부팅 복구가 돌지 않는다)' : false }
+const posixUrl = { skip: process.platform === 'win32' ? '대화 폴더 file:// URI 가 POSIX 경로다(윈도우 fileURLToPath 는 드라이브 없는 경로를 거절) — agy 해석기·재부팅 복구는 macOS·리눅스 전용이다' : false }
 const dir = mkdtempSync(join(tmpdir(), 'wagy-'))
 process.env.AGY_CLI_DIR = join(dir, 'agy')
 process.env.CLAUDE_PROJECTS_DIR = join(dir, 'claude', 'projects')
@@ -43,7 +45,7 @@ sdb.exec("CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY,
 const summary = (id, uris, steps = 8, preview = 'Reply with exactly: PONG-1') => sdb.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)').run(id, '', preview, steps, '2026-11-28 17:14:39.105782+00:00', JSON.stringify(uris), '2026-11-28 17:14:34.91933+00:00')
 const convDb = (id, mtime = null) => { const f = join(process.env.AGY_CLI_DIR, 'conversations', `${id}.db`); writeFileSync(f, 'x'); if (mtime != null) utimesSync(f, new Date(mtime), new Date(mtime)) }
 
-test('agy: 그 칸의 agy 프로세스가 연 presence lock → 확정(direct). 첫 요청 전(연 lock 없음) → null', async () => {
+test('agy: 그 칸의 agy 프로세스가 연 presence lock → 확정(direct). 첫 요청 전(연 lock 없음) → null', posix, async () => {
   reset()
   writeFileSync(lock(A1), '')
   lsof.set(12618, [join(process.env.AGY_CLI_DIR, 'conversation_summaries.db'), lock(A1)])
@@ -53,7 +55,7 @@ test('agy: 그 칸의 agy 프로세스가 연 presence lock → 확정(direct). 
   assert.equal(await S.agy.resolve({ pids: [53169] }), null)
 })
 
-test('agy: 남은 lock 파일(프로세스 없음)은 근거가 아니다 — 파일이 있어도 연 프로세스가 없으면 null·free', async () => {
+test('agy: 남은 lock 파일(프로세스 없음)은 근거가 아니다 — 파일이 있어도 연 프로세스가 없으면 null·free', posix, async () => {
   reset()
   writeFileSync(lock(A2), '')
   assert.equal(await S.agy.resolve({ pids: [22608] }), null)
@@ -67,7 +69,7 @@ test('agy: 남은 lock 파일(프로세스 없음)은 근거가 아니다 — �
   assert.equal(await S.agy.liveHolders('01a20000-0000-7000-8000-00000000beef'), 'free', 'lock 파일 자체가 없음')
 })
 
-test('agy: 하위 프로세스(자손)가 연 lock 도 잡고, 한 프로세스가 lock 둘을 쥐면 정하지 않는다', async () => {
+test('agy: 하위 프로세스(자손)가 연 lock 도 잡고, 한 프로세스가 lock 둘을 쥐면 정하지 않는다', posix, async () => {
   reset()
   lsof.set(9001, [lock(A1)])
   assert.deepEqual(await S.agy.resolve({ pids: [9000, 9001] }), { sid: A1, direct: true })
@@ -76,7 +78,7 @@ test('agy: 하위 프로세스(자손)가 연 lock 도 잡고, 한 프로세스�
   assert.equal(await S.agy.resolve({ pids: [9000, 9001] }), null)
 })
 
-test('agy 대화 기록: workspace_uris 의 첫 file:// 폴더, 단계 수, 마지막 요청', () => {
+test('agy 대화 기록: workspace_uris 의 첫 file:// 폴더, 단계 수, 마지막 요청', posixUrl, () => {
   reset()
   summary(A1, ['file:///tmp/resume-e2e/agy/proj'])
   convDb(A1)
@@ -99,9 +101,12 @@ test('agy 재개 명령: 대화 폴더로 cd, --dangerously-skip-permissions, --
   const odd = `/Users/me/한글 폴더/it's "q" $HOME`
   const cmd = resumeCommand(cfg, 'agy', A1, odd)
   // 셸이 실제로 읽는 인자를 확인한다: sh 로 풀어 마지막 인자(설정 JSON)를 되읽는다.
-  const argv = JSON.parse(execFileSync('/bin/sh', ['-c', `${JSON.stringify(process.execPath)} -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- ${cmd.split(' && ')[1].replace(/^agy /, '')}`], { encoding: 'utf8' }))
-  assert.equal(argv[1], A1)
-  assert.deepEqual(JSON.parse(argv[argv.length - 1]), { trustedWorkspaces: [odd, `/private${odd}`] })
+  // 재개 명령은 POSIX 셸 한 줄이다(재부팅 복구가 macOS·리눅스 전용) — 윈도우에는 /bin/sh 가 없어 풀어 보는 단계만 건너뛴다.
+  if (process.platform !== 'win32') {
+    const argv = JSON.parse(execFileSync('/bin/sh', ['-c', `${JSON.stringify(process.execPath)} -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- ${cmd.split(' && ')[1].replace(/^agy /, '')}`], { encoding: 'utf8' }))
+    assert.equal(argv[1], A1)
+    assert.deepEqual(JSON.parse(argv[argv.length - 1]), { trustedWorkspaces: [odd, `/private${odd}`] })
+  }
   assert.equal(cmd.startsWith(`cd -- '/Users/me/한글 폴더/it'\\''s "q" $HOME' && `), true)
   assert.equal(resumeCommand(cfg, 'agy', A1, null), null)
   assert.equal(freshCommand(cfg, 'agy', '/w'), `cd -- '/w' && agy --dangerously-skip-permissions --settings '{"trustedWorkspaces":["/w","/private/w"]}'`)
@@ -110,7 +115,7 @@ test('agy 재개 명령: 대화 폴더로 cd, --dangerously-skip-permissions, --
   db.close()
 })
 
-test('재부팅 판정: agy 칸은 A(출처 lock), 대화 폴더가 기록에 없으면 그때 칸의 폴더. 살아 있는 lock 이면 C(alive)', async () => {
+test('재부팅 판정: agy 칸은 A(출처 lock), 대화 폴더가 기록에 없으면 그때 칸의 폴더. 살아 있는 lock 이면 C(alive)', posix, async () => {
   reset()
   const BOOT = Date.parse('2026-11-29T01:00:00Z'), PRE_OK = '2026-11-29T00:59:30.000Z'
   const NOURI = '01a20000-0000-7000-8000-0000000000a3'

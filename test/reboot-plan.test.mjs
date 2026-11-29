@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+const posix = { skip: process.platform === 'win32' ? '프로세스 시작 시각(ps)·연 파일(lsof)로 대화를 확정하는 해석기는 macOS·리눅스 전용이다(윈도우에서 startTimes·openFiles·fileHolders 는 null, bootAtMs 도 null 이라 재부팅 복구가 돌지 않는다)' : false }
 const root = mkdtempSync(join(tmpdir(), 'whosup-rplan-'))
 process.env.CLAUDE_PROJECTS_DIR = join(root, 'projects')
 process.env.OMO_CODING_AGENT_DIR = join(root, 'omo')
@@ -242,7 +243,7 @@ test('S0-4: 재개 명령은 settings.agent_cmd 를 따른다(운영 launchd 는
   db.close()
 })
 
-test('S0-5: 새 수집기가 부팅 전 수집에서 sidSeenAt 을 채우면 부팅 뒤 판정이 확정(A, 출처 pid)이 된다 — 해석기(pid 기록·시작 시각) → core 세션 → 수집기 → 판정', async () => {
+test('S0-5: 새 수집기가 부팅 전 수집에서 sidSeenAt 을 채우면 부팅 뒤 판정이 확정(A, 출처 pid)이 된다 — 해석기(pid 기록·시작 시각) → core 세션 → 수집기 → 판정', posix, async () => {
   const { RESOLVERS, _setPsExec } = await import('../src/runtime/sessions.mjs')
   const core = await import('../src/runtime/core.mjs')
   const { collectOnce } = await import('../src/collector.mjs')

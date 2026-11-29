@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+const posix = { skip: process.platform === 'win32' ? '프로세스 시작 시각(ps)·연 파일(lsof)로 대화를 확정하는 해석기는 macOS·리눅스 전용이다(윈도우에서 startTimes·openFiles·fileHolders 는 null, bootAtMs 도 null 이라 재부팅 복구가 돌지 않는다)' : false }
 const dir = mkdtempSync(join(tmpdir(), 'wgrok-'))
 process.env.GROK_HOME = join(dir, 'grok')
 process.env.CLAUDE_PROJECTS_DIR = join(dir, 'claude', 'projects')
@@ -44,7 +45,7 @@ function conv(id, cwd, { chat = true, mtime = null } = {}) {
   return d
 }
 
-test('grok: 살아 있고 시작 시각이 맞는 pid 의 항목 → 확정(direct)', async () => {
+test('grok: 살아 있고 시작 시각이 맞는 pid 의 항목 → 확정(direct)', posix, async () => {
   reset()
   procs.set(61259, LSTART)
   active([entry()])
@@ -65,7 +66,7 @@ test('grok: 시작 시각 불일치(pid 재사용)·죽은 pid 의 남은 항목
   assert.equal(await S.grok.resolve({ pids: [70000] }), null, '다른 칸의 grok 항목은 이 칸의 답이 아니다')
 })
 
-test('grok: 래퍼 밑의 하위 프로세스(자손)도 잡고, 가까운 프로세스가 먼저다', async () => {
+test('grok: 래퍼 밑의 하위 프로세스(자손)도 잡고, 가까운 프로세스가 먼저다', posix, async () => {
   reset()
   procs.set(61259, LSTART); procs.set(61300, LSTART)
   active([entry({ pid: 61300, session_id: G2 }), entry()])
@@ -73,7 +74,7 @@ test('grok: 래퍼 밑의 하위 프로세스(자손)도 잡고, 가까운 프�
   assert.deepEqual(await S.grok.resolve({ pids: [5000, 61300] }), { sid: G2, direct: true })
 })
 
-test('grok: active_sessions 로 못 정하면 lsof 의 events.jsonl 로 보조(확인 필요 direct:false). 둘 이상이면 null', async () => {
+test('grok: active_sessions 로 못 정하면 lsof 의 events.jsonl 로 보조(확인 필요 direct:false). 둘 이상이면 null', posix, async () => {
   reset()
   active([])
   const ev = (id) => `${process.env.GROK_HOME}/sessions/${encodeURIComponent(CWD)}/${id}/events.jsonl`
@@ -88,7 +89,7 @@ test('grok: active_sessions 로 못 정하면 lsof 의 events.jsonl 로 보조(�
   assert.equal(await S.grok.resolve({ pids: [61259] }), null, 'lsof 를 못 돌리면 null')
 })
 
-test('grok liveHolders: held(살아 있고 시작 시각 같음) · free(항목 없음·죽음) · unknown(파일 모양이 다름)', async () => {
+test('grok liveHolders: held(살아 있고 시작 시각 같음) · free(항목 없음·죽음) · unknown(파일 모양이 다름)', posix, async () => {
   reset()
   rmSync(join(process.env.GROK_HOME, 'active_sessions.json'), { force: true })
   assert.equal(await S.grok.liveHolders(G1), 'free', '파일 없음')
@@ -128,7 +129,7 @@ test('grok 재개 명령: 대화 폴더로 cd 한 뒤 grok --resume <id>. 따옴
   db.close()
 })
 
-test('재부팅 판정: grok 칸(부팅 직전 active_sessions 로 확정)은 A, 명령은 대화 폴더로 cd 한 뒤 grok --resume. 살아 있으면 C(alive)', async () => {
+test('재부팅 판정: grok 칸(부팅 직전 active_sessions 로 확정)은 A, 명령은 대화 폴더로 cd 한 뒤 grok --resume. 살아 있으면 C(alive)', posix, async () => {
   reset()
   const BOOT = Date.parse('2026-11-29T01:00:00Z'), PRE_OK = '2026-11-29T00:59:30.000Z'
   conv(G2, '/tmp/g p', { mtime: BOOT - 3600000 })

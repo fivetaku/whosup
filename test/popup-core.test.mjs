@@ -6,10 +6,11 @@ import { EventEmitter } from 'node:events'
 import { closeSync, constants as fsConstants, createReadStream, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { startFakeCore, agentTerm, term } from '../test-support/fake-core.mjs'
 
+const posixAttach = { skip: process.platform === 'win32' ? '터미널 탭 attach(실시간 흐름)는 윈도우에서 unsupported 로 거절한다(CHANGELOG 0.2.3: refused on Windows)' : false }
 const dir = mkdtempSync(join(tmpdir(), 'wpc-'))
 const SOCK = join(dir, 'core.sock')
 Object.assign(process.env, {
@@ -298,7 +299,7 @@ test('터미널 탭 입력: 그 세션에 열린 흐름에만 들어간다 — �
   assert.deepEqual(fake.written, [])
 })
 
-test('터미널 탭 흐름: attach 는 이미 raw 인 PTY 에서 뜨고, 붙자마자 친 Enter·Ctrl+C 도 바이트 그대로 간다(줄바꿈·신호로 바뀌지 않는다)', async (t) => {
+test('터미널 탭 흐름: attach 는 이미 raw 인 PTY 에서 뜨고, 붙자마자 친 Enter·Ctrl+C 도 바이트 그대로 간다(줄바꿈·신호로 바뀌지 않는다)', posixAttach, async (t) => {
   // 가짜 attach: 스스로 raw 로 바꾸지 않는다. 뜨자마자 PTY 의 입력 모드를 알리고, 받은 두 바이트를 16진으로 돌려준다.
   const fakeHc = join(dir, 'fake-hc.sh')
   writeFileSync(fakeHc, "#!/bin/sh\nprintf 'MODE:'; stty -a | tr ' \\t' '\\n\\n' | grep -xE -- '-?(icanon|isig|icrnl|echo)' | tr '\\n' ,; printf ':GOT:'; dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \\n'; printf ':END'\n", { mode: 0o755 })
@@ -326,7 +327,7 @@ test('터미널 탭 흐름: attach 는 이미 raw 인 PTY 에서 뜨고, 붙자�
   assert.equal(hex, '0d03')
 })
 
-test('터미널 탭 흐름: 크기를 가져간 흐름이 닫히면 앱 터미널을 가져가기 전 크기로 되돌린 뒤에 끝낸다', async (t) => {
+test('터미널 탭 흐름: 크기를 가져간 흐름이 닫히면 앱 터미널을 가져가기 전 크기로 되돌린 뒤에 끝낸다', posixAttach, async (t) => {
   // 가짜 attach: PTY 크기를 처음과 바뀔 때마다 SIZE:<행>x<열> 로 알린다.
   const fakeHc = join(dir, 'fake-hc-size.mjs')
   writeFileSync(fakeHc, `#!${process.execPath}\nconst p = () => process.stdout.write('SIZE:' + process.stdout.rows + 'x' + process.stdout.columns + '\\r\\n')\np(); process.stdout.on('resize', p); process.stdin.resume()\n`, { mode: 0o755 })
@@ -509,7 +510,7 @@ test('HTTP: 쓰기 가능한 로컬 보드에서 코어 세션 화면을 읽고 
   // 앱 세션도 올리기를 받는다. 창이 그 경로를 글에 붙여 보내고, 코어에는 붙여넣고 Enter 한 번으로 간다.
   const upload = await fetch(`${base}/api/term/upload?id=${f.id}&name=a.png`, { method: 'POST', headers: { 'content-type': 'image/png' }, body: new Uint8Array([1, 2, 3]), signal: AbortSignal.timeout(5000) })
   const up = await upload.json()
-  assert.equal(upload.status, 200); assert.ok(up.ok && up.path.startsWith(popup.attachDir() + '/') && up.path.endsWith('-a.png'), up.path)
+  assert.equal(upload.status, 200); assert.ok(up.ok && up.path.startsWith(popup.attachDir() + sep) && up.path.endsWith('-a.png'), up.path)
   const withFile = await post({ id: f.id, text: `look\n${up.path}`, enter: true })
   assert.deepEqual([withFile.status, await withFile.json()], [200, { ok: true }])
   process.env.WHOSUP_READONLY = '1'

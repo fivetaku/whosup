@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+const posix = { skip: process.platform === 'win32' ? '프로세스 시작 시각(ps)·연 파일(lsof)로 대화를 확정하는 해석기는 macOS·리눅스 전용이다(윈도우에서 startTimes·openFiles·fileHolders 는 null, bootAtMs 도 null 이라 재부팅 복구가 돌지 않는다)' : false }
 const dir = mkdtempSync(join(tmpdir(), 'wsess-'))
 process.env.CLAUDE_PROJECTS_DIR = join(dir, 'claude', 'projects')
 process.env.OMO_CODING_AGENT_DIR = join(dir, 'omo')
@@ -33,7 +34,7 @@ test('lstart 읽기: 공백 수와 무관하게 UTC 로 읽는다', () => {
   assert.equal(S.parseLstart('garbage'), null)
 })
 
-test('claude: procStart(UTC)가 ps 의 UTC 시작 시각과 같으면 확정(direct). 로컬 시각 글자는 늘 어긋난다', async () => {
+test('claude: procStart(UTC)가 ps 의 UTC 시작 시각과 같으면 확정(direct). 로컬 시각 글자는 늘 어긋난다', posix, async () => {
   reset()
   procs.set(50394, 'Sat Nov 28 15:07:03 2026')
   pidFile(50394, { sessionId: SID, procStart: 'Sat Nov 28 15:07:03 2026', kind: 'interactive', version: '2.1.332' })
@@ -58,7 +59,7 @@ test('claude: PID 재사용(시작 시각 다름)·파일 없음·ps 실패 → 
   rmPid(50400)
 })
 
-test('claude: 하위 claude(kind≠interactive)는 건너뛰고, 래퍼(teamclaude node) 밑의 대화형 claude 를 잡는다', async () => {
+test('claude: 하위 claude(kind≠interactive)는 건너뛰고, 래퍼(teamclaude node) 밑의 대화형 claude 를 잡는다', posix, async () => {
   reset()
   // 목록 순서 = fg(teamclaude node, 기록 없음) → 셸 → 자식 claude -p(작업자) → 손자 대화형 claude
   procs.set(61003, 'Sat Nov 28 10:00:01 2026'); procs.set(61004, 'Sat Nov 28 10:00:02 2026')
@@ -75,7 +76,7 @@ test('claude: procStart 가 없는 옛 모양 기록은 보여 주기만 한다(
   rmPid(70001)
 })
 
-test('claude liveHolders: held(살아 있고 시작 시각 같음) · free(죽음·재사용) · unknown(procStart 없음·ps 실패)', async () => {
+test('claude liveHolders: held(살아 있고 시작 시각 같음) · free(죽음·재사용) · unknown(procStart 없음·ps 실패)', posix, async () => {
   reset()
   assert.equal(await S.claude.liveHolders(SID), 'free', '기록 없음')
   pidFile(52001, { sessionId: SID, procStart: 'Sat Nov 28 10:00:00 2026', kind: 'interactive' })
@@ -112,7 +113,7 @@ test('omo 폴더 이름: --<cwd 의 / 를 - 로>--', () => {
   assert.equal(S.omoDirName('/Users/me'), '--Users-me--')
 })
 
-test('omo: 이번 부팅의 holder 이고 시작 시각이 맞으면 확정. 이전 부팅의 남은 holder·PID 재사용은 null', async () => {
+test('omo: 이번 부팅의 holder 이고 시작 시각이 맞으면 확정. 이전 부팅의 남은 holder·PID 재사용은 null', posix, async () => {
   reset()
   const start = Date.UTC(2026, 10, 28, 1, 0, 0)
   procs.set(81001, 'Sat Nov 28 01:00:00 2026')
@@ -130,7 +131,7 @@ test('omo: 이번 부팅의 holder 이고 시작 시각이 맞으면 확정. 이
   assert.equal(await S.omo.resolve({ pids: [81003], cwd: '/w/omo3' }), null)
 })
 
-test('omo liveHolders: 이전 부팅 holder 는 죽은 것(free), 필드 없음은 unknown, 살아 있으면 held', async () => {
+test('omo liveHolders: 이전 부팅 holder 는 죽은 것(free), 필드 없음은 unknown, 살아 있으면 held', posix, async () => {
   reset()
   const id = '01a21541-0000-7000-8000-0000000000aa'
   holder('/w/lh', id, 82001, { bootAtMs: PREV_BOOT, processStartedAtMs: 1 })
