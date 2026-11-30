@@ -6,6 +6,38 @@ All notable changes to whosup are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-11-30
+
+### Added
+
+- OMO and Codex sessions in the window. OMO gets the Chat tab and stats chips
+  (requests, answers and one-line tool calls; tool results and thinking are
+  left out). Codex gets them only when whosup confirms that pane's
+  conversation (codex started with `--no-daemon` and its SessionStart hook
+  installed, see `docs/codex-session-hook.md`); otherwise the Chat tab says
+  why in one line and the window shows the Terminal tab. An OMO question
+  (Ask user) with one question and one choice gets answer buttons that send
+  only the number key, since OMO submits on the number; OMO multi-question
+  and multi-select prompts, OMO permission prompts and Codex approval prompts
+  get no buttons. Codex 0.172 has no question tool in its default mode, so
+  Codex gets no answer buttons. The `/` list shows OMO prompt templates as
+  `/<name>` and skills as `/skill:<name>`, and Codex built-in commands (Codex
+  0.172 ignores `~/.codex/prompts`). OMO and Codex show the model and
+  reasoning effort as chips you can't click; changing settings from the
+  window stays Claude Code-only.
+- What view-only and read-only connections can read in a session window, for
+  every agent: the chat without tool output or thinking, the session state
+  with model and effort, and the `/` command names and descriptions (Claude
+  Code commands and skills, OMO prompt and skill names, Codex built-in
+  commands).
+
+### Changed
+
+- The Chat tab and stats chips now work for OMO sessions and for Codex
+  sessions whose conversation is confirmed, not only for Claude Code. The
+  model, effort, permission-mode and ultracode chips that change settings stay
+  Claude Code-only.
+
 ## [0.2.3] - 2026-11-30
 
 ### Added

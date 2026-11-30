@@ -21,7 +21,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { questionOf } from './context.mjs'
-import { capsOf, providerOf, transcriptOf } from './providers/index.mjs'
+import { capsOf, chatSourceOf, providerOf, transcriptOf } from './providers/index.mjs'
 import * as claude from './providers/claude.mjs'
 import { isWindows } from '../platform.mjs'
 import * as herdr from '../runtime/herdr.mjs'
@@ -506,8 +506,9 @@ export const CHAT_KEEP = 80
 // after: 지난번에 읽은 끝 위치(바이트). 없거나 파일이 줄었으면 끝에서 CHAT_TAIL_BYTES만 다시 읽는다(reset:true).
 export function readChat(row, after) {
   const ad = providerOf(row)
-  const file = ad?.caps.chat ? transcriptOf(row) : null
-  if (!file) return { ok: true, chat: false }
+  const { file, why } = ad?.caps.chat ? chatSourceOf(row) : {}
+  // why: 대화를 읽지 않는 까닭(어댑터가 아는 경우만 — 창의 대화 탭이 그 한 줄을 보인다)
+  if (!file) return { ok: true, chat: false, ...(why ? { reason: why } : {}) }
   const size = statSync(file).size
   const fresh = !Number.isInteger(after) || after < 0 || after > size
   // 처음 읽기: 끝 1.5MB에 말풍선이 없으면(큰 줄 하나 안에서 시작 등) 6MB·24MB로 넓혀 다시 본다.
@@ -839,6 +840,8 @@ export async function answer(t, body) {
     if (!fresh.ask || fresh.ask.question_key !== body.question_key || fresh.ask.screen_gen !== body.screen_gen) return { ok: false, code: 'prompt_changed' }
     await press(t, body.cancel === true ? 'esc' : String(body.choice))
     if (body.cancel === true) return { ok: true, confirmed: false }
+    // 숫자 하나가 고르고 바로 제출하는 에이전트(OMO 질문 창)는 여기서 끝난다 — 더 누를 키가 없다.
+    if (providerOf(fresh.state)?.answerBy === 'number') return { ok: true, confirmed: true }
     const after = await promptNow(t)
     // A changed screen could be the next question or an approval. Never auto-confirm it.
     if (!after.ask || after.ask.question_key !== body.question_key || after.ask.screen_gen !== body.screen_gen
@@ -1002,7 +1005,7 @@ export async function control(t, row, kind, value, { waitMs = 3000 } = {}) {
   })
 }
 
-// ── '/' 목록: 그 에이전트의 어댑터가 만든다. 아직 목록이 없는 에이전트(OMO·Codex)와 셸 칸은 지금까지처럼 Claude 목록에서 스킬만 뺀 것을 받는다.
+// ── '/' 목록: 그 에이전트의 어댑터가 만든다(이름 = '/' 뒤에 넣을 글). 에이전트를 모르는 칸(셸·확인 전)은 지금까지처럼 Claude 목록에서 스킬만 뺀 것을 받는다.
 export function listCommands(row) {
   const ad = providerOf(row)
   return { ok: true, commands: ad?.caps.commands ? ad.listCommands(row, transcriptOf(row)) : claude.listCommands(row, null) }

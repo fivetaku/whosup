@@ -354,3 +354,35 @@ for (const [name, operation] of [operations[0], operations[4]]) {
     assert.deepEqual({ ok: result.ok, code: result.code, enters: enters(f) }, { ok: false, code: 'prompt_blocked', enters: [] })
   })
 }
+
+// ── OMO·Codex: 실제 화면(test/fixtures/agent_screens.json, rig 22 실측)으로 답 단추와 거절 ──
+const agentScreens = JSON.parse(readFileSync(new URL('./fixtures/agent_screens.json', import.meta.url), 'utf8'))
+const asAgent = (f, provider) => ({ ...f.target, row: { provider, status: 'idle' } })
+test('OMO question: state binds the real question and a button sends only its number, which submits it', async () => {
+  const f = fixture({ status: 'blocked', agent: 'omo', screen: agentScreens.omo_question, afterWriteScreen: 'answered' })
+  const t = asAgent(f, 'omo')
+  const s = await popup.readState(t, t.row)
+  assert.equal(s.ask?.question, 'Which color do you prefer?')
+  assert.deepEqual(s.ask.options.map((o) => o.label), ['red', 'green', 'blue'])
+  assert.deepEqual(await popup.answer(t, { question_key: s.ask.question_key, screen_gen: s.ask.screen_gen, choice: 2 }), { ok: true, confirmed: true })
+  assert.deepEqual(writes(f), [['pane', 'send-keys', 'w1:p1', '2']])
+})
+test('OMO question: a changed screen fingerprint (the countdown ticked) sends nothing', async () => {
+  const f = fixture({ status: 'blocked', agent: 'omo', screen: agentScreens.omo_question })
+  const t = asAgent(f, 'omo')
+  const ask = (await popup.readState(t, t.row)).ask
+  assert.ok(ask)
+  f.update({ ...f.state(), screen: agentScreens.omo_question.replace('Ask user · 30m', 'Ask user · 29m') })
+  assert.equal((await popup.answer(t, { ...ask, choice: 1 })).code, 'prompt_changed')
+  assert.deepEqual(writes(f), [])
+})
+for (const [name, agent] of [['omo_permission', 'omo'], ['codex_approval', 'codex']]) {
+  test(`${name}: no buttons; an answer and text are refused with zero writes`, async () => {
+    const f = fixture({ status: 'blocked', agent, screen: agentScreens[name] })
+    const t = asAgent(f, agent)
+    assert.equal((await popup.readState(t, t.row)).ask, null)
+    assert.equal((await popup.answer(t, { question_key: 'x', screen_gen: 'x', choice: 1 })).ok, false)
+    assert.equal((await sendText(t, '1', true)).code, 'prompt_blocked')
+    assert.deepEqual(writes(f), [])
+  })
+}

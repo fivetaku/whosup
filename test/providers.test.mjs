@@ -17,10 +17,10 @@ test('providerOf maps each known provider to its adapter', () => {
   assert.equal(providerOf({ provider: 'codex' }), codex)
 })
 
-test('Claude has every flag; OMO and Codex start with every flag off', () => {
+test('Claude has every flag; OMO has chat, stats, ask, commands and model; Codex has commands and model (chat and stats only on a confirmed row)', () => {
   assert.deepEqual({ ...capsOf({ provider: 'claude' }) }, all(true))
-  assert.deepEqual({ ...capsOf({ provider: 'omo' }) }, all(false))
-  assert.deepEqual({ ...capsOf({ provider: 'codex' }) }, all(false))
+  assert.deepEqual({ ...capsOf({ provider: 'omo' }) }, { ...all(true), control: false })
+  assert.deepEqual({ ...capsOf({ provider: 'codex' }) }, { ...all(false), commands: true, model: true })
   for (const fn of ['chatFromLines', 'metaFromLines', 'askFromScreen', 'listCommands', 'modelFromLines', 'effortFromLines']) assert.equal(typeof claude[fn], 'function', fn)
 })
 
