@@ -16,7 +16,7 @@ const pane = {
   pane_id: 'w1:p1', cwd: dir,
   terminal_id: state.terminal ?? 'terminal-1',
   agent_session: { value: state.incarnation ?? 'conversation-1' },
-  ...(state.status === 'shell' ? {} : { agent: 'claude', agent_status: state.status }),
+  ...(state.status === 'shell' ? {} : { agent: state.agent ?? 'claude', agent_status: state.status }),
 }
 const reply = (result) => console.log(JSON.stringify({ result }))
 const lookup = (cmd[0] === 'pane' && ['get', 'list'].includes(cmd[1])) || (cmd[0] === 'agent' && cmd[1] === 'list')

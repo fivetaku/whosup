@@ -82,6 +82,24 @@ test('설정 칩은 공급자 이름이 아니라 상태의 기능 표시(agent_
   assert.deepEqual(await chipsFor('omo', true), ['model', 'effort', 'mode', 'ultra'], '이름이 omo 여도 표시가 켜지면 보인다')
 })
 
+test('설정 조작이 없는 세션(OMO·Codex)은 모델·추론 수준을 누를 수 없는 칩으로만 보이고, 눌러도 메뉴가 열리거나 무엇이 가지 않는다', async () => {
+  for (const lang of ['ko', 'en']) {
+    const T = copyOf(lang), ui = page(lang, false, {}, 'herdr-core', { card: { provider: 'codex' } })
+    const base = state('idle', null)
+    await ui.load({ ...base, claude: false, agent_caps: { ...base.agent_caps, ask: false, control: false }, can_submit: true, mode: 'auto', effort: 'xhigh', modelLabel: 'gpt-6.2-sol' })
+    assert.deepEqual(ui.p.el.querySelectorAll('[data-ctl]'), [], lang)
+    const chips = ui.p.el.querySelectorAll('.ctls [data-chip]')
+    assert.deepEqual(chips.map((c) => [c.tag, c.dataset.chip, c.textContent, c.getAttribute('title'), c.getAttribute('aria-label')]),
+      [['span', 'model', 'gpt-6.2-sol', T.ctlReadOnly, `${T.cModel}: gpt-6.2-sol`], ['span', 'effort', 'Xhigh', T.ctlReadOnly, `${T.cEffort}: Xhigh`]], lang)
+    for (const c of chips) await ui.click(c)
+    assert.equal(ui.p.el.querySelector('.menu'), null, `${lang}: no menu`)
+    assert.deepEqual(ui.sent, [], `${lang}: nothing sent`)
+    // 읽은 값이 없으면 칩도 없다(대화를 확정하지 못한 Codex 칸)
+    await ui.load({ ...base, claude: false, agent_caps: { ...base.agent_caps, control: false }, can_submit: true, effort: null, modelLabel: null })
+    assert.deepEqual(ui.p.el.querySelectorAll('.ctls [data-chip]'), [], lang)
+  }
+})
+
 test('설정을 바꾸는 동안 창이 막힘 안내로 바뀌지 않고 칩이 남으며, 끝나면 돌려받은 상태를 바로 보여 준다', async () => {
   const ui = page('ko', false, {}, 'herdr-core')
   const before = { ...state('idle', null), claude: true, can_submit: true, mode: 'auto', effort: 'high', modelLabel: 'Opus 5.5', ultracode: false }
